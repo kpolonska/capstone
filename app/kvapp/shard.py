@@ -1,49 +1,251 @@
-"""Shard server: stores items in memory. Internal API on port 8081 (see ADR-004, ADR-006)."""
+"""Shard server: stores items in memory with S3-backed replication."""
 
+import base64
+import json
+import logging
+import os
 import threading
+import time
+
 from http.server import ThreadingHTTPServer
 from urllib.parse import unquote
 
 from .common import Base
+from .event_log import S3EventLog
 
 PORT = 8081
 
 
 class ShardState:
-    def __init__(self):
+    def __init__(self, event_log=None, is_leader=True,
+                 local_path=None):
         self.items = {}
-        self.lock = threading.Lock()
+        self.versions = {}
+        self.last_applied = 0
+        self.lock = threading.RLock()
+
+        self.event_log = event_log
+        self.is_leader = is_leader
+        self.local_path = local_path
+        self.write_failed = False
+
+    def apply_event(self, event):
+        version = event["version"]
+        key = event["key"]
+
+        if version != self.last_applied + 1:
+            raise RuntimeError("Unexpected event sequence")
+
+        if event["op"] == "PUT":
+            self.items[key] = event["value"]
+        elif event["op"] == "DELETE":
+            self.items.pop(key, None)
+        else:
+            raise ValueError("Unknown operation")
+
+        self.versions[key] = version
+        self.last_applied = version
+
+    def persist_event(self, event):
+        if self.local_path is None:
+            return
+
+        record = dict(event)
+
+        if "value" in record:
+            record["value"] = base64.b64encode(
+                record["value"]
+            ).decode("ascii")
+
+        with open(self.local_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    def restore(self):
+        with self.lock:
+            self.write_failed = True
+
+            self.items.clear()
+            self.versions.clear()
+            self.last_applied = 0
+
+            if self.local_path and os.path.exists(self.local_path):
+                with open(self.local_path, "rb+") as f:
+                    while True:
+                        position = f.tell()
+                        line = f.readline()
+
+                        if not line:
+                            break
+
+                        if not line.endswith(b"\n"):
+                            f.seek(position)
+                            f.truncate()
+                            break
+
+                        event = json.loads(line)
+
+                        if "value" in event:
+                            event["value"] = base64.b64decode(
+                                event["value"]
+                            )
+
+                        self.apply_event(event)
+
+            self.synchronize()
+            self.write_failed = False
+
+    def synchronize(self):
+        if self.event_log is None:
+            return
+
+        with self.lock:
+            try:
+                for event in self.event_log.read_after(
+                    self.last_applied
+                ):
+                    self.persist_event(event)
+                    self.apply_event(event)
+
+            except Exception:
+                self.write_failed = True
+                raise
+
+    def write(self, op, key, value=None):
+        if not self.is_leader:
+            raise PermissionError("Only the leader accepts writes")
+
+        with self.lock:
+            if self.write_failed:
+                raise RuntimeError("Leader requires recovery")
+
+            if op not in ("PUT", "DELETE"):
+                raise ValueError("Unknown operation")
+
+            if op == "DELETE" and key not in self.items:
+                return None
+
+            version = self.last_applied + 1
+
+            event = {
+                "version": version,
+                "op": op,
+                "key": key,
+            }
+
+            if op == "PUT":
+                event["value"] = value
+
+            try:
+                if self.event_log is not None:
+                    self.event_log.append(version, op, key, value)
+
+                self.persist_event(event)
+                self.apply_event(event)
+
+            except Exception:
+                self.write_failed = True
+                raise
+
+            return version
 
 
 def make_handler(state):
     class ShardHandler(Base):
         def _key(self):
-            # Internal path: /data/<url-encoded partition key>
             if not self.path.startswith("/data/"):
                 return None
+
             return unquote(self.path[len("/data/"):])
 
         def _route(self, head=False):
             if self.path == "/health":
                 with state.lock:
-                    return self.reply_json(200, {"items": len(state.items)}, head)
+                    return self.reply_json(
+                        503 if state.write_failed else 200,
+                        {
+                            "items": len(state.items),
+                            "last_applied": state.last_applied,
+                            "is_leader": state.is_leader,
+                            "write_failed": state.write_failed,
+                        },
+                        head,
+                    )
+
             key = self._key()
+
             if key is None:
-                return self.reply_json(404, {"error": "not found"}, head)
-            if self.command == "PUT":
-                body = self.read_body()
-                with state.lock:
-                    state.items[key] = body
-                return self.reply(200, b"", head=head)
+                return self.reply_json(
+                    404, {"error": "not found"}, head
+                )
+
+            if self.command in ("PUT", "DELETE"):
+                body = (
+                    self.read_body()
+                    if self.command == "PUT"
+                    else None
+                )
+
+                if not state.is_leader:
+                    return self.reply_json(
+                        403,
+                        {"error": "Only the leader accepts writes"},
+                        head,
+                    )
+
+                try:
+                    version = state.write(
+                        self.command, key, body
+                    )
+                except Exception:
+                    logging.exception("Shard write failed")
+
+                    return self.reply_json(
+                        503,
+                        {"error": "Write failed"},
+                        head,
+                    )
+
+                if version is None:
+                    return self.reply_json(
+                        404, {"error": "no such item"}, head
+                    )
+
+                return self.reply(
+                    200,
+                    b"",
+                    head=head,
+                    headers={"X-Version": version},
+                )
+
             with state.lock:
+                if state.write_failed:
+                    return self.reply_json(
+                        503,
+                        {"error": "Replica requires recovery"},
+                        head,
+                    )
+
                 value = state.items.get(key)
+                version = state.versions.get(key, 0)
+
+            headers = {"X-Version": version}
+
             if value is None:
-                return self.reply_json(404, {"error": "no such item"}, head)
-            if self.command == "DELETE":
-                with state.lock:
-                    state.items.pop(key, None)
-                return self.reply(200, b"", head=head)
-            return self.reply(200, value, head=head)  # GET and HEAD
+                return self.reply_json(
+                    404,
+                    {"error": "no such item"},
+                    head,
+                    headers=headers,
+                )
+
+            return self.reply(
+                200,
+                value,
+                head=head,
+                headers=headers,
+            )
 
         def do_GET(self):
             self._route()
@@ -60,6 +262,60 @@ def make_handler(state):
     return ShardHandler
 
 
+def replication_loop(state, interval=0.5):
+    while True:
+        try:
+            if state.write_failed:
+                state.restore()
+            elif not state.is_leader:
+                state.synchronize()
+
+        except Exception:
+            logging.exception("Replica synchronization or recovery failed")
+
+        time.sleep(interval)
+
+
 def serve(port=PORT):
-    server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(ShardState()))
+    import boto3
+
+    shard_id = os.environ["SHARD_ID"]
+    bucket = os.environ["REPLICATION_BUCKET"]
+    replica_role = os.environ["REPLICA_ROLE"]
+
+    if replica_role not in ("leader", "follower"):
+        raise ValueError("Invalid replica role")
+
+    local_path = "/var/lib/kv/events.jsonl"
+
+    os.makedirs(
+        os.path.dirname(local_path),
+        exist_ok=True,
+    )
+
+    event_log = S3EventLog(
+        client=boto3.client("s3"),
+        bucket=bucket,
+        shard_id=shard_id,
+    )
+
+    state = ShardState(
+        event_log=event_log,
+        is_leader=(replica_role == "leader"),
+        local_path=local_path,
+    )
+
+    state.restore()
+
+    threading.Thread(
+        target=replication_loop,
+        args=(state,),
+        daemon=True,
+    ).start()
+
+    server = ThreadingHTTPServer(
+        ("0.0.0.0", port),
+        make_handler(state),
+    )
+
     server.serve_forever()
