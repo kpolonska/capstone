@@ -1,3 +1,4 @@
+
 name: test-and-deploy
 
 "on":
@@ -65,69 +66,81 @@ jobs:
         run: |
           aws s3 cp app.zip s3://kv-code-211125386643/app.zip
 
-      - name: Generate release template
+      - name: Generate intermediate infrastructure template
         run: |
           python <<'PY'
-          import os
-          import re
           from pathlib import Path
 
           template = Path("infra/app.yaml").read_text()
 
-          release = (
-              os.environ["GITHUB_SHA"]
-              + "Run"
-              + os.environ["GITHUB_RUN_ID"]
-              + "Attempt"
-              + os.environ["GITHUB_RUN_ATTEMPT"]
+          start = template.index("\n  Coordinator:\n")
+          end = template.index("\nOutputs:\n")
+
+          intermediate = (
+              template[:start]
+              + "\nOutputs:\n"
+              + "  ReplicationBucketName:\n"
+              + "    Value: !Ref ReplicationBucket\n"
           )
 
-          resources = [
-              "Coordinator",
-              "ShardA",
-              "ShardAFollower1",
-              "ShardAFollower2",
-              "ShardB",
-              "ShardBFollower1",
-              "ShardBFollower2",
-          ]
-
-          for resource in resources:
-              template = re.sub(
-                  rf"(?m)^  {resource}:",
-                  f"  {resource}Release{release}:",
-                  template,
-              )
-
-              template = template.replace(
-                  f"!GetAtt {resource}.",
-                  f"!GetAtt {resource}Release{release}.",
-              )
-
-          Path("infra/app-release.yaml").write_text(template)
+          Path("infra/app-base.yaml").write_text(intermediate)
+          print(intermediate)
           PY
 
-      - name: Validate release template
+      - name: Validate CloudFormation templates
         run: |
           aws cloudformation validate-template \
-            --template-body file://infra/app-release.yaml
+            --template-body file://infra/app-base.yaml
 
-      - name: Stop previous application instances
+          aws cloudformation validate-template \
+            --template-body file://infra/app.yaml
+
+      - name: Record previous EC2 instances
+        id: previous
         run: |
           IDS=$(aws cloudformation list-stack-resources \
             --stack-name kv-app \
             --query "StackResourceSummaries[?ResourceType=='AWS::EC2::Instance' && ResourceStatus!='DELETE_COMPLETE'].PhysicalResourceId" \
             --output text)
 
-          if [ -n "$IDS" ] && [ "$IDS" != "None" ]; then
-            aws ec2 stop-instances --instance-ids $IDS
-            aws ec2 wait instance-stopped --instance-ids $IDS
+          echo "instances=$IDS" >> "$GITHUB_OUTPUT"
+
+      - name: Remove previous application instances
+        run: |
+          aws cloudformation deploy \
+            --template-file infra/app-base.yaml \
+            --stack-name kv-app \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides CodeVersion="$GITHUB_SHA"
+
+      - name: Wait for previous instances to terminate
+        env:
+          OLD_IDS: ${{ steps.previous.outputs.instances }}
+        run: |
+          if [ -n "$OLD_IDS" ] && [ "$OLD_IDS" != "None" ]; then
+            aws ec2 wait instance-terminated \
+              --instance-ids $OLD_IDS
+          fi
+
+      - name: Check available instance capacity
+        run: |
+          COUNT=$(aws ec2 describe-instances \
+            --filters "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+            --query "length(Reservations[].Instances[])" \
+            --output text)
+
+          echo "Existing instances: $COUNT"
+          echo "Required new instances: 7"
+
+          if [ "$((COUNT + 7))" -gt 9 ]; then
+            echo "Insufficient AWS Academy instance capacity"
+            exit 1
           fi
 
       - name: Deploy the kv-app stack
         run: |
           aws cloudformation deploy \
-            --template-file infra/app-release.yaml \
+            --template-file infra/app.yaml \
             --stack-name kv-app \
             --no-fail-on-empty-changeset \
             --parameter-overrides CodeVersion="$GITHUB_SHA"
