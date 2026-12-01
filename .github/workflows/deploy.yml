@@ -1,17 +1,19 @@
 name: test-and-deploy
 
-on:
+"on":
   push:
-    branches: [main]
-  pull_request:
+    branches:
+      - main
+  pull_request: {}
 
 concurrency:
-  group: kv-app-${{ github.ref }}
+  group: ${{ format('kv-app-{0}', github.ref) }}
   cancel-in-progress: false
 
 jobs:
   test:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
 
@@ -20,18 +22,22 @@ jobs:
           python-version: "3.9"
 
       - name: Install dependencies
-        run: pip install -r app/requirements.txt
+        run: |
+          python -m pip install -r app/requirements.txt
 
       - name: Unit and end-to-end tests
-        run: cd app && python -m unittest discover -s tests -v
+        working-directory: app
+        run: |
+          python -m unittest discover -s tests -v
 
   deploy:
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
 
     env:
       AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
       AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
@@ -43,10 +49,14 @@ jobs:
         with:
           python-version: "3.9"
 
+      - name: Verify AWS credentials
+        run: |
+          aws sts get-caller-identity
+
       - name: Package the application
         run: |
           mkdir -p build
-          pip install -r app/requirements.txt --target build
+          python -m pip install -r app/requirements.txt --target build
           cp -r app/kvapp build/
           cd build
           zip -qr ../app.zip .
@@ -57,17 +67,20 @@ jobs:
 
       - name: Generate release template
         run: |
-          python - <<'PY'
+          python <<'PY'
           import os
           import re
           from pathlib import Path
 
           template = Path("infra/app.yaml").read_text()
+
           release = (
-    		os.environ["GITHUB_SHA"]
-    		+ "Run" + os.environ["GITHUB_RUN_ID"]
-   		+ "Attempt" + os.environ["GITHUB_RUN_ATTEMPT"]
-	  )
+              os.environ["GITHUB_SHA"]
+              + "Run"
+              + os.environ["GITHUB_RUN_ID"]
+              + "Attempt"
+              + os.environ["GITHUB_RUN_ATTEMPT"]
+          )
 
           resources = [
               "Coordinator",
@@ -81,9 +94,14 @@ jobs:
 
           for resource in resources:
               template = re.sub(
-                  rf"\b{resource}\b",
-                  f"{resource}Release{release}",
+                  rf"(?m)^  {resource}:",
+                  f"  {resource}Release{release}:",
                   template,
+              )
+
+              template = template.replace(
+                  f"!GetAtt {resource}.",
+                  f"!GetAtt {resource}Release{release}.",
               )
 
           Path("infra/app-release.yaml").write_text(template)
@@ -107,12 +125,12 @@ jobs:
           fi
 
       - name: Deploy the kv-app stack
-        run: >
-          aws cloudformation deploy
-          --template-file infra/app-release.yaml
-          --stack-name kv-app
-          --no-fail-on-empty-changeset
-          --parameter-overrides CodeVersion=${{ github.sha }}
+        run: |
+          aws cloudformation deploy \
+            --template-file infra/app-release.yaml \
+            --stack-name kv-app \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides CodeVersion="$GITHUB_SHA"
 
       - name: Read stack outputs
         id: out
@@ -133,58 +151,84 @@ jobs:
           echo "shard_b_f2=$(get ShardBFollower2PrivateIp)" >> "$GITHUB_OUTPUT"
 
       - name: Wait for the coordinator
+        env:
+          COORD: ${{ steps.out.outputs.coord }}
         run: |
           for i in $(seq 1 40); do
-            curl -fsS --max-time 5 \
-              "http://${{ steps.out.outputs.coord }}:8080/health" && exit 0
+            if curl -fsS --max-time 5 "http://$COORD:8080/health"; then
+              exit 0
+            fi
             sleep 15
           done
+
           exit 1
 
       - name: Register all replicas
+        env:
+          COORD: ${{ steps.out.outputs.coord }}
+          SHARD_A: ${{ steps.out.outputs.shard_a }}
+          SHARD_A_F1: ${{ steps.out.outputs.shard_a_f1 }}
+          SHARD_A_F2: ${{ steps.out.outputs.shard_a_f2 }}
+          SHARD_B: ${{ steps.out.outputs.shard_b }}
+          SHARD_B_F1: ${{ steps.out.outputs.shard_b_f1 }}
+          SHARD_B_F2: ${{ steps.out.outputs.shard_b_f2 }}
         run: |
-          C="http://${{ steps.out.outputs.coord }}:8080/shards"
+          C="http://$COORD:8080/shards"
 
           register() {
-            curl -fsS -X POST "$C" \
+            curl -fsS --max-time 10 -X POST "$C" \
               -H "Content-Type: application/json" \
               -d "{\"id\":\"$1\",\"replica_id\":\"$2\",\"role\":\"$3\",\"url\":\"http://$4:8081\"}"
           }
 
-          register a a-leader leader "${{ steps.out.outputs.shard_a }}"
-          register a a-follower1 follower "${{ steps.out.outputs.shard_a_f1 }}"
-          register a a-follower2 follower "${{ steps.out.outputs.shard_a_f2 }}"
+          register a a-leader leader "$SHARD_A"
+          register a a-follower1 follower "$SHARD_A_F1"
+          register a a-follower2 follower "$SHARD_A_F2"
 
-          register b b-leader leader "${{ steps.out.outputs.shard_b }}"
-          register b b-follower1 follower "${{ steps.out.outputs.shard_b_f1 }}"
-          register b b-follower2 follower "${{ steps.out.outputs.shard_b_f2 }}"
+          register b b-leader leader "$SHARD_B"
+          register b b-follower1 follower "$SHARD_B_F1"
+          register b b-follower2 follower "$SHARD_B_F2"
 
       - name: Verify replica registration
+        env:
+          COORD: ${{ steps.out.outputs.coord }}
         run: |
-          curl -fsS "http://${{ steps.out.outputs.coord }}:8080/health" |
-          python -c '
-          import json, sys
-          data = json.load(sys.stdin)
+          curl -fsS --max-time 10 \
+            "http://$COORD:8080/health" > health.json
+
+          python <<'PY'
+          import json
+
+          with open("health.json") as f:
+              data = json.load(f)
+
           assert data["replicas"] == {"a": 3, "b": 3}, data
           assert data["quorum"] == {"N": 3, "W": 1, "R": 3}, data
+
           print(data)
-          '
+          PY
 
       - name: Smoke test through the coordinator
+        env:
+          COORD: ${{ steps.out.outputs.coord }}
         run: |
-          T="http://${{ steps.out.outputs.coord }}:8080/tables/smoke"
+          T="http://$COORD:8080/tables/smoke"
 
-          curl -fsS -X PUT "$T"
+          curl -fsS --max-time 10 -X PUT "$T"
 
           for i in $(seq 1 40); do
             if curl -fsS --max-time 10 -X PUT "$T/items/k" -d "v" &&
                [ "$(curl -fsS --max-time 10 "$T/items/k")" = "v" ]; then
-              curl -fsS -X DELETE "$T/items/k"
 
-              STATUS=$(curl -s --max-time 10 -o /dev/null \
-                -w "%{http_code}" "$T/items/k")
+              curl -fsS --max-time 10 -X DELETE "$T/items/k"
+
+              STATUS=$(curl -sS --max-time 10 \
+                -o /dev/null \
+                -w "%{http_code}" \
+                "$T/items/k")
 
               test "$STATUS" = "404"
+
               echo "Quorum smoke test passed"
               exit 0
             fi
