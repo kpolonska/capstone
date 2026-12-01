@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: KV store app - coordinator in public subnet, two shards in private subnets
+Description: KV store app - coordinator and two replicated shards
 
 Parameters:
   InstanceProfileName:
@@ -14,7 +14,7 @@ Parameters:
   CodeVersion:
     Type: String
     Default: dev
-    Description: Changes with each code release; a new value replaces the instances so they run the new zip.
+    Description: Application release identifier.
 
 Resources:
   CoordinatorSG:
@@ -40,6 +40,22 @@ Resources:
           ToPort: 8081
           SourceSecurityGroupId: !Ref CoordinatorSG
       Tags: [{ Key: Name, Value: kv-shard-sg }]
+
+  ReplicationBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub kv-replication-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
 
   Coordinator:
     Type: AWS::EC2::Instance
@@ -101,8 +117,81 @@ Resources:
           UNIT
           echo "ROLE=shard" > /etc/kv.env
           echo "SHARD_ID=a" >> /etc/kv.env
+          echo "REPLICA_ROLE=leader" >> /etc/kv.env
+          echo "REPLICATION_BUCKET=${ReplicationBucket}" >> /etc/kv.env
+          echo "AWS_DEFAULT_REGION=${AWS::Region}" >> /etc/kv.env
           systemctl daemon-reload && systemctl enable --now kv
       Tags: [{ Key: Name, Value: kv-shard-a }]
+
+  ShardAFollower1:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      IamInstanceProfile: !Ref InstanceProfileName
+      SubnetId: !ImportValue kv-network-PrivateSubnetB
+      SecurityGroupIds: [!Ref ShardSG]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          # code-version: ${CodeVersion}
+          dnf install -y python3
+          aws s3 cp s3://${CodeBucket}/app.zip /opt/app.zip
+          python3 -m zipfile -e /opt/app.zip /opt/kv
+          cat > /etc/systemd/system/kv.service <<'UNIT'
+          [Unit]
+          Description=kv-app
+          After=network-online.target
+          [Service]
+          WorkingDirectory=/opt/kv
+          EnvironmentFile=/etc/kv.env
+          ExecStart=/usr/bin/python3 -m kvapp
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          echo "ROLE=shard" > /etc/kv.env
+          echo "SHARD_ID=a" >> /etc/kv.env
+          echo "REPLICA_ROLE=follower" >> /etc/kv.env
+          echo "REPLICATION_BUCKET=${ReplicationBucket}" >> /etc/kv.env
+          echo "AWS_DEFAULT_REGION=${AWS::Region}" >> /etc/kv.env
+          systemctl daemon-reload && systemctl enable --now kv
+      Tags: [{ Key: Name, Value: kv-shard-a-follower1 }]
+
+  ShardAFollower2:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      IamInstanceProfile: !Ref InstanceProfileName
+      SubnetId: !ImportValue kv-network-PrivateSubnetA
+      SecurityGroupIds: [!Ref ShardSG]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          # code-version: ${CodeVersion}
+          dnf install -y python3
+          aws s3 cp s3://${CodeBucket}/app.zip /opt/app.zip
+          python3 -m zipfile -e /opt/app.zip /opt/kv
+          cat > /etc/systemd/system/kv.service <<'UNIT'
+          [Unit]
+          Description=kv-app
+          After=network-online.target
+          [Service]
+          WorkingDirectory=/opt/kv
+          EnvironmentFile=/etc/kv.env
+          ExecStart=/usr/bin/python3 -m kvapp
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          echo "ROLE=shard" > /etc/kv.env
+          echo "SHARD_ID=a" >> /etc/kv.env
+          echo "REPLICA_ROLE=follower" >> /etc/kv.env
+          echo "REPLICATION_BUCKET=${ReplicationBucket}" >> /etc/kv.env
+          echo "AWS_DEFAULT_REGION=${AWS::Region}" >> /etc/kv.env
+          systemctl daemon-reload && systemctl enable --now kv
+      Tags: [{ Key: Name, Value: kv-shard-a-follower2 }]
 
   ShardB:
     Type: AWS::EC2::Instance
@@ -133,13 +222,96 @@ Resources:
           UNIT
           echo "ROLE=shard" > /etc/kv.env
           echo "SHARD_ID=b" >> /etc/kv.env
+          echo "REPLICA_ROLE=leader" >> /etc/kv.env
+          echo "REPLICATION_BUCKET=${ReplicationBucket}" >> /etc/kv.env
+          echo "AWS_DEFAULT_REGION=${AWS::Region}" >> /etc/kv.env
           systemctl daemon-reload && systemctl enable --now kv
       Tags: [{ Key: Name, Value: kv-shard-b }]
+
+  ShardBFollower1:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      IamInstanceProfile: !Ref InstanceProfileName
+      SubnetId: !ImportValue kv-network-PrivateSubnetA
+      SecurityGroupIds: [!Ref ShardSG]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          # code-version: ${CodeVersion}
+          dnf install -y python3
+          aws s3 cp s3://${CodeBucket}/app.zip /opt/app.zip
+          python3 -m zipfile -e /opt/app.zip /opt/kv
+          cat > /etc/systemd/system/kv.service <<'UNIT'
+          [Unit]
+          Description=kv-app
+          After=network-online.target
+          [Service]
+          WorkingDirectory=/opt/kv
+          EnvironmentFile=/etc/kv.env
+          ExecStart=/usr/bin/python3 -m kvapp
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          echo "ROLE=shard" > /etc/kv.env
+          echo "SHARD_ID=b" >> /etc/kv.env
+          echo "REPLICA_ROLE=follower" >> /etc/kv.env
+          echo "REPLICATION_BUCKET=${ReplicationBucket}" >> /etc/kv.env
+          echo "AWS_DEFAULT_REGION=${AWS::Region}" >> /etc/kv.env
+          systemctl daemon-reload && systemctl enable --now kv
+      Tags: [{ Key: Name, Value: kv-shard-b-follower1 }]
+
+  ShardBFollower2:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      IamInstanceProfile: !Ref InstanceProfileName
+      SubnetId: !ImportValue kv-network-PrivateSubnetB
+      SecurityGroupIds: [!Ref ShardSG]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          # code-version: ${CodeVersion}
+          dnf install -y python3
+          aws s3 cp s3://${CodeBucket}/app.zip /opt/app.zip
+          python3 -m zipfile -e /opt/app.zip /opt/kv
+          cat > /etc/systemd/system/kv.service <<'UNIT'
+          [Unit]
+          Description=kv-app
+          After=network-online.target
+          [Service]
+          WorkingDirectory=/opt/kv
+          EnvironmentFile=/etc/kv.env
+          ExecStart=/usr/bin/python3 -m kvapp
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          echo "ROLE=shard" > /etc/kv.env
+          echo "SHARD_ID=b" >> /etc/kv.env
+          echo "REPLICA_ROLE=follower" >> /etc/kv.env
+          echo "REPLICATION_BUCKET=${ReplicationBucket}" >> /etc/kv.env
+          echo "AWS_DEFAULT_REGION=${AWS::Region}" >> /etc/kv.env
+          systemctl daemon-reload && systemctl enable --now kv
+      Tags: [{ Key: Name, Value: kv-shard-b-follower2 }]
 
 Outputs:
   CoordinatorPublicIp:
     Value: !GetAtt Coordinator.PublicIp
+  ReplicationBucketName:
+    Value: !Ref ReplicationBucket
   ShardAPrivateIp:
     Value: !GetAtt ShardA.PrivateIp
+  ShardAFollower1PrivateIp:
+    Value: !GetAtt ShardAFollower1.PrivateIp
+  ShardAFollower2PrivateIp:
+    Value: !GetAtt ShardAFollower2.PrivateIp
   ShardBPrivateIp:
     Value: !GetAtt ShardB.PrivateIp
+  ShardBFollower1PrivateIp:
+    Value: !GetAtt ShardBFollower1.PrivateIp
+  ShardBFollower2PrivateIp:
+    Value: !GetAtt ShardBFollower2.PrivateIp

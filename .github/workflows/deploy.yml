@@ -5,62 +5,191 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: kv-app-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.9"
+
+      - name: Install dependencies
+        run: pip install -r app/requirements.txt
+
       - name: Unit and end-to-end tests
-        run: cd app && python -m unittest -v tests.test_kvapp
+        run: cd app && python -m unittest discover -s tests -v
 
   deploy:
     needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+
     env:
       AWS_REGION: us-east-1
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
       AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+
       - name: Package the application
-        run: cd app && python -m zipfile -c app.zip kvapp
+        run: |
+          mkdir -p build
+          pip install -r app/requirements.txt --target build
+          cp -r app/kvapp build/
+          cd build
+          zip -qr ../app.zip .
+
       - name: Upload the package to S3
-        run: aws s3 cp app/app.zip s3://kv-code-211125386643/app.zip
+        run: |
+          aws s3 cp app.zip s3://kv-code-211125386643/app.zip
+
+      - name: Generate release template
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          template = Path("infra/app.yaml").read_text()
+          release = (
+    		os.environ["GITHUB_SHA"]
+    		+ "Run" + os.environ["GITHUB_RUN_ID"]
+   		+ "Attempt" + os.environ["GITHUB_RUN_ATTEMPT"]
+	  )
+
+          resources = [
+              "Coordinator",
+              "ShardA",
+              "ShardAFollower1",
+              "ShardAFollower2",
+              "ShardB",
+              "ShardBFollower1",
+              "ShardBFollower2",
+          ]
+
+          for resource in resources:
+              template = re.sub(
+                  rf"\b{resource}\b",
+                  f"{resource}Release{release}",
+                  template,
+              )
+
+          Path("infra/app-release.yaml").write_text(template)
+          PY
+
+      - name: Validate release template
+        run: |
+          aws cloudformation validate-template \
+            --template-body file://infra/app-release.yaml
+
+      - name: Stop previous application instances
+        run: |
+          IDS=$(aws cloudformation list-stack-resources \
+            --stack-name kv-app \
+            --query "StackResourceSummaries[?ResourceType=='AWS::EC2::Instance' && ResourceStatus!='DELETE_COMPLETE'].PhysicalResourceId" \
+            --output text)
+
+          if [ -n "$IDS" ] && [ "$IDS" != "None" ]; then
+            aws ec2 stop-instances --instance-ids $IDS
+            aws ec2 wait instance-stopped --instance-ids $IDS
+          fi
+
       - name: Deploy the kv-app stack
         run: >
-          aws cloudformation deploy --template-file infra/app.yaml --stack-name kv-app
-          --no-fail-on-empty-changeset --parameter-overrides CodeVersion=${{ github.sha }}
+          aws cloudformation deploy
+          --template-file infra/app-release.yaml
+          --stack-name kv-app
+          --no-fail-on-empty-changeset
+          --parameter-overrides CodeVersion=${{ github.sha }}
+
       - name: Read stack outputs
         id: out
         run: |
-          get() { aws cloudformation describe-stacks --stack-name kv-app \
-            --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
+          get() {
+            aws cloudformation describe-stacks \
+              --stack-name kv-app \
+              --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" \
+              --output text
+          }
+
           echo "coord=$(get CoordinatorPublicIp)" >> "$GITHUB_OUTPUT"
           echo "shard_a=$(get ShardAPrivateIp)" >> "$GITHUB_OUTPUT"
+          echo "shard_a_f1=$(get ShardAFollower1PrivateIp)" >> "$GITHUB_OUTPUT"
+          echo "shard_a_f2=$(get ShardAFollower2PrivateIp)" >> "$GITHUB_OUTPUT"
           echo "shard_b=$(get ShardBPrivateIp)" >> "$GITHUB_OUTPUT"
+          echo "shard_b_f1=$(get ShardBFollower1PrivateIp)" >> "$GITHUB_OUTPUT"
+          echo "shard_b_f2=$(get ShardBFollower2PrivateIp)" >> "$GITHUB_OUTPUT"
+
       - name: Wait for the coordinator
         run: |
-          for i in $(seq 1 20); do
-            curl -fsS "http://${{ steps.out.outputs.coord }}:8080/health" && exit 0
+          for i in $(seq 1 40); do
+            curl -fsS --max-time 5 \
+              "http://${{ steps.out.outputs.coord }}:8080/health" && exit 0
             sleep 15
           done
           exit 1
-      - name: Register the shards
+
+      - name: Register all replicas
         run: |
           C="http://${{ steps.out.outputs.coord }}:8080/shards"
-          curl -fsS -X POST "$C" -H "Content-Type: application/json" \
-            -d "{\"id\":\"a\",\"url\":\"http://${{ steps.out.outputs.shard_a }}:8081\"}"
-          curl -fsS -X POST "$C" -H "Content-Type: application/json" \
-            -d "{\"id\":\"b\",\"url\":\"http://${{ steps.out.outputs.shard_b }}:8081\"}"
+
+          register() {
+            curl -fsS -X POST "$C" \
+              -H "Content-Type: application/json" \
+              -d "{\"id\":\"$1\",\"replica_id\":\"$2\",\"role\":\"$3\",\"url\":\"http://$4:8081\"}"
+          }
+
+          register a a-leader leader "${{ steps.out.outputs.shard_a }}"
+          register a a-follower1 follower "${{ steps.out.outputs.shard_a_f1 }}"
+          register a a-follower2 follower "${{ steps.out.outputs.shard_a_f2 }}"
+
+          register b b-leader leader "${{ steps.out.outputs.shard_b }}"
+          register b b-follower1 follower "${{ steps.out.outputs.shard_b_f1 }}"
+          register b b-follower2 follower "${{ steps.out.outputs.shard_b_f2 }}"
+
+      - name: Verify replica registration
+        run: |
+          curl -fsS "http://${{ steps.out.outputs.coord }}:8080/health" |
+          python -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data["replicas"] == {"a": 3, "b": 3}, data
+          assert data["quorum"] == {"N": 3, "W": 1, "R": 3}, data
+          print(data)
+          '
+
       - name: Smoke test through the coordinator
         run: |
           T="http://${{ steps.out.outputs.coord }}:8080/tables/smoke"
+
           curl -fsS -X PUT "$T"
-          curl -fsS -X PUT "$T/items/k" -d "v"
-          test "$(curl -fsS "$T/items/k")" = "v"
-          curl -fsS -X DELETE "$T/items/k"
+
+          for i in $(seq 1 40); do
+            if curl -fsS --max-time 10 -X PUT "$T/items/k" -d "v" &&
+               [ "$(curl -fsS --max-time 10 "$T/items/k")" = "v" ]; then
+              curl -fsS -X DELETE "$T/items/k"
+
+              STATUS=$(curl -s --max-time 10 -o /dev/null \
+                -w "%{http_code}" "$T/items/k")
+
+              test "$STATUS" = "404"
+              echo "Quorum smoke test passed"
+              exit 0
+            fi
+
+            sleep 15
+          done
+
+          exit 1
