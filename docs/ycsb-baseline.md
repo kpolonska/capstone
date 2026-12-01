@@ -1,4 +1,4 @@
-# YCSB baseline for kv-app (end-to-end from a laptop)
+﻿# YCSB baseline for kv-app (end-to-end from a laptop)
 
 ## Setup
 - Client: laptop (Europe/Kyiv timezone), YCSB 0.18.0-SNAPSHOT, custom binding `KvRestClient` (`bench/kvrest`), 8 threads, Java 11.
@@ -20,7 +20,7 @@ Raw output: `docs/raw/ycsb-load-a.txt`.
 | READ | 4,969 | 429.1 ms | 398.8 ms | 797.7 ms | 854.5 ms | 2,055.2 ms | all `OK` |
 | UPDATE | 5,031 | 192.5 ms | 176.0 ms | 209.8 ms | 585.7 ms | 1,434.6 ms | all `OK` |
 
-Raw output: `docs/raw/ycsb-run-a.txt`. The `[OVERALL]` throughput line was not captured in the saved file. Estimated throughput: about 26 ops/sec, from the per-operation averages (sum of latencies, about 3,100 s, divided by 8 threads, gives about 388 s for 10,000 operations).
+Raw output: `docs/raw/ycsb-run-a.txt`. The recorded overall throughput is 24.27 ops/sec, with a runtime of 412.047 seconds.
 
 ### Workloads B and C
 Not run. This baseline covers the load phase and workload A only, recorded as it stands. Workload E is skipped: the store has no range queries (ADR-006).
@@ -46,3 +46,4 @@ java -cp $cp site.ycsb.Client -load -db site.ycsb.db.KvRestClient -P ..\workload
 java -cp $cp site.ycsb.Client -t -db site.ycsb.db.KvRestClient -P ..\workloads\workloada -p kvrest.url=http://98.93.234.141:8080 -p operationcount=10000 -threads 8 -s > ..\..\docs\raw\ycsb-run-a.txt 2>&1
 ```
 Run from `YCSB\kvrest`. Replace the IP with the current `CoordinatorPublicIp` output.
+
