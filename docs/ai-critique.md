@@ -30,3 +30,65 @@
 ## Status (M2)
 
 - Open: all eight findings. #1, #2 and #3 are the scope of M3 and the CI step. #5 and #8 are small and can be fixed in the next code change.
+
+## M3: replication and durability
+
+|#|Severity|Finding|Why it matters|Suggested fix|
+|-|-|-|-|-|
+|1|High|Strict R=3 quorum requires all three replicas to respond.|One unavailable follower prevents reads for the entire logical shard.|Evaluate alternative quorum configurations together with stronger write acknowledgment guarantees.|
+|2|High|No automatic leader election.|Leader failure prevents new writes even though acknowledged events remain recoverable from S3.|Implement leader election with fencing to prevent concurrent leaders.|
+|3|High|Coordinator metadata remains in memory.|Coordinator restart loses table metadata and replica registrations, making persisted records temporarily inaccessible.|Persist table metadata and restore replica registrations automatically.|
+|4|High|API authentication and registration authorization remain absent.|External callers can modify data or attempt unauthorized replica registration.|Authenticate clients and restrict registration to trusted infrastructure.|
+|5|Medium|Every quorum read contacts all three replicas.|All replicas receive equal read traffic, but replication does not increase independent read capacity.|Reconsider the quorum strategy while preserving the required consistency guarantees.|
+|6|Medium|Follower synchronization holds a lock during S3 requests.|Slow S3 requests can block local reads and increase quorum latency.|Fetch events outside the state lock and acquire it only when applying events.|
+|7|Medium|S3 event logs grow without compaction.|Storage consumption and full recovery time increase with the number of historical writes.|Introduce snapshots and safe log compaction.|
+|8|Medium|Followers poll S3 every 500 milliseconds.|Continuous polling generates requests even when no writes occur.|Introduce adaptive polling intervals or event notifications.|
+|9|Medium|Application deployment removes old instances before creating replacements.|The service becomes temporarily unavailable during deployment.|Use rolling replacement when infrastructure quotas permit it.|
+|10|Medium|Replica recovery can require replaying the complete event history.|Replacement instances may take increasingly long to become available.|Restore from periodic snapshots before replaying subsequent events.|
+|11|Medium|Coordinator remains a single point of failure.|All external operations depend on one coordinator instance.|Replicate coordinator metadata and introduce redundant coordinators.|
+|12|Low|YCSB benchmarks were performed over the public internet on different dates.|Network variability prevents isolating the performance impact of replication.|Repeat benchmarks under controlled conditions inside the VPC.|
+
+## Status (M3)
+
+### Previous findings addressed
+
+- Shard data durability: addressed through S3-backed event logs.
+- Shard restart recovery: addressed through local event persistence
+  and incremental synchronization.
+- Application replacement: addressed through the two-stage
+  CloudFormation deployment workflow.
+- Deployment verification: addressed through automated tests,
+  replica registration checks and CRUD smoke tests.
+
+### Verified behavior
+
+- Seven EC2 instances successfully deployed.
+- Three replicas registered for each logical shard.
+- Leader-only writes.
+- Follower synchronization through S3.
+- Quorum reads return the newest record version.
+- Writes continue while a follower is stopped.
+- Reads for the affected shard return HTTP 503 while quorum
+  cannot be reached.
+- All 20 test records were readable with their updated values
+  after the stopped follower restarted.
+- All five replication unit tests passed.
+- Both YCSB benchmark phases completed with 100% successful
+  operations.
+
+### Accepted limitations and unresolved findings
+
+The strict quorum configuration prioritizes consistency over
+read availability. Automatic leader election, coordinator
+redundancy, log compaction and rolling deployment remain
+unimplemented.
+
+Read-load balancing remains a partial implementation because
+every quorum read requires all three replicas.
+
+Authentication, coordinator metadata persistence, HEAD response
+semantics and shard rebalancing remain unresolved.
+
+The observed YCSB throughput improvement is not evidence that
+replication itself improves performance.
+
