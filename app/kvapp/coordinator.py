@@ -1,9 +1,11 @@
-"""Coordinator: public REST API on port 8080. Routes keys to shards via the ring (ADR-004, ADR-005, ADR-006)."""
+"""Coordinator: public REST API on port 8080 with quorum reads."""
 
 import json
 import threading
 import urllib.error
 import urllib.request
+
+from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 from urllib.parse import quote, unquote
 
@@ -13,60 +15,245 @@ from .ring import Ring
 PORT = 8080
 SHARD_TIMEOUT = 3
 
+N = 3
+W = 1
+R = 3
+
 
 def make_handler(ring, shards, tables, lock):
     class CoordinatorHandler(Base):
+
         def _forward(self, shard_url, pkey, method, body=None):
             req = urllib.request.Request(
-                f"{shard_url}/data/{quote(pkey, safe='')}", data=body, method=method)
+                f"{shard_url}/data/{quote(pkey, safe='')}",
+                data=body,
+                method=method,
+            )
+
             try:
-                with urllib.request.urlopen(req, timeout=SHARD_TIMEOUT) as r:
-                    return r.status, r.read() if method == "GET" else b""
+                with urllib.request.urlopen(
+                    req, timeout=SHARD_TIMEOUT
+                ) as response:
+
+                    version = response.headers.get("X-Version")
+
+                    return (
+                        response.status,
+                        response.read() if method == "GET" else b"",
+                        int(version) if version is not None else None,
+                    )
+
             except urllib.error.HTTPError as e:
-                return e.code, b""
+                with e:
+                    version = e.headers.get("X-Version")
+
+                    return (
+                        e.code,
+                        b"",
+                        int(version) if version is not None else None,
+                    )
+
             except (urllib.error.URLError, OSError):
-                return 503, b""
+                return 503, b"", None
+
+        def _write(self, replicas, pkey, method, body):
+            leaders = [
+                replica
+                for replica in replicas
+                if replica["role"] == "leader"
+            ]
+
+            if len(leaders) != W:
+                return 503, b"", None
+
+            return self._forward(
+                leaders[0]["url"],
+                pkey,
+                method,
+                body,
+            )
+
+        def _quorum_read(self, replicas, pkey, method):
+            if len(replicas) != N:
+                return 503, b"", None
+
+            with ThreadPoolExecutor(max_workers=N) as executor:
+                futures = [
+                    executor.submit(
+                        self._forward,
+                        replica["url"],
+                        pkey,
+                        method,
+                    )
+                    for replica in replicas
+                ]
+
+                responses = []
+
+                for future in futures:
+                    try:
+                        responses.append(future.result())
+                    except Exception:
+                        responses.append((503, b"", None))
+
+            valid = [
+                response
+                for response in responses
+                if response[0] in (200, 404)
+                and response[2] is not None
+                and response[2] >= 0
+            ]
+
+            if len(valid) < R:
+                return 503, b"", None
+
+            return max(valid, key=lambda response: response[2])
 
         def _route(self, head=False):
             path = self.path.split("?", 1)[0]
-            parts = path.split("/", 4)  # ['', 'tables', table, 'items', key]
+            parts = path.split("/", 4)
+
             if self.command == "GET" and path == "/health":
-                return self.reply_json(200, {"shards": ring.shards(), "tables": len(tables)}, head)
-            if len(parts) >= 3 and parts[1] == "tables" and len(parts) == 3:
+                with lock:
+                    return self.reply_json(
+                        200,
+                        {
+                            "shards": ring.shards(),
+                            "tables": len(tables),
+                            "replicas": {
+                                shard_id: len(replicas)
+                                for shard_id, replicas in shards.items()
+                            },
+                            "quorum": {
+                                "N": N,
+                                "W": W,
+                                "R": R,
+                            },
+                        },
+                        head,
+                    )
+
+            if len(parts) == 3 and parts[1] == "tables":
                 table = unquote(parts[2])
+
                 if self.command == "PUT":
                     with lock:
                         tables.add(table)
-                    return self.reply_json(200, {"table": table}, head)
-            if len(parts) == 5 and parts[1] == "tables" and parts[3] == "items":
-                table, key = unquote(parts[2]), unquote(parts[4])
+
+                    return self.reply_json(
+                        200, {"table": table}, head
+                    )
+
+            if (
+                len(parts) == 5
+                and parts[1] == "tables"
+                and parts[3] == "items"
+            ):
+                table = unquote(parts[2])
+                key = unquote(parts[4])
+
+                body = (
+                    self.read_body()
+                    if self.command == "PUT"
+                    else None
+                )
+
                 with lock:
                     exists = table in tables
+
                 if not exists:
-                    return self.reply_json(404, {"error": "no such table"}, head)
-                pkey = f"{table}/{key}"  # partition key per ADR-006
+                    return self.reply_json(
+                        404, {"error": "no such table"}, head
+                    )
+
+                pkey = f"{table}/{key}"
+
                 try:
                     with lock:
                         shard_id = ring.lookup(pkey.encode())
-                        shard_url = shards[shard_id]
+                        replicas = list(shards[shard_id].values())
+
                 except LookupError:
-                    return self.reply_json(503, {"error": "no shards registered"}, head)
-                body = self.read_body() if self.command == "PUT" else None
+                    return self.reply_json(
+                        503,
+                        {"error": "no shards registered"},
+                        head,
+                    )
+
                 method = self.command
-                status, data = self._forward(shard_url, pkey, method, body)
+
+                if method in ("PUT", "DELETE"):
+                    status, data, version = self._write(
+                        replicas,
+                        pkey,
+                        method,
+                        body,
+                    )
+
+                elif method in ("GET", "HEAD"):
+                    status, data, version = self._quorum_read(
+                        replicas,
+                        pkey,
+                        method,
+                    )
+
+                else:
+                    return self.reply_json(
+                        405, {"error": "method not allowed"}, head
+                    )
+
                 if status == 503:
-                    return self.reply_json(503, {"error": f"shard {shard_id} unreachable"}, head)
+                    return self.reply_json(
+                        503,
+                        {
+                            "error": (
+                                f"Shard {shard_id}: "
+                                "required replicas unavailable"
+                            )
+                        },
+                        head,
+                    )
+
+                headers = (
+                    {"X-Version": version}
+                    if version is not None
+                    else None
+                )
+
                 if method == "GET" and status == 200:
-                    return self.reply(200, data, head=head)
-                if method == "HEAD" or method == "DELETE" or method == "PUT":
-                    return self.reply(status, b"", head=head)
-                return self.reply_json(status, {"error": "no such item"}, head)
-            return self.reply_json(404, {"error": "not found"}, head)
+                    return self.reply(
+                        200,
+                        data,
+                        head=head,
+                        headers=headers,
+                    )
+
+                if method in ("HEAD", "DELETE", "PUT"):
+                    return self.reply(
+                        status,
+                        b"",
+                        head=head,
+                        headers=headers,
+                    )
+
+                return self.reply_json(
+                    status,
+                    {"error": "no such item"},
+                    head,
+                    headers=headers,
+                )
+
+            return self.reply_json(
+                404, {"error": "not found"}, head
+            )
 
         def do_GET(self):
             if self.path == "/shards":
                 with lock:
-                    return self.reply_json(200, {"shards": {k: v for k, v in shards.items()}})
+                    return self.reply_json(
+                        200, {"shards": shards}
+                    )
+
             self._route()
 
         def do_HEAD(self):
@@ -79,23 +266,90 @@ def make_handler(ring, shards, tables, lock):
             self._route()
 
         def do_POST(self):
-            # Shard registration (M2 task 3): POST /shards {"id": "a", "url": "http://10.0.10.202:8081"}
             if self.path != "/shards":
-                return self.reply_json(404, {"error": "not found"})
+                return self.reply_json(
+                    404, {"error": "not found"}
+                )
+
             try:
                 info = json.loads(self.read_body() or b"{}")
-                shard_id, url = str(info["id"]), str(info["url"]).rstrip("/")
-            except (ValueError, KeyError):
-                return self.reply_json(400, {"error": "expected JSON with id and url"})
+
+                shard_id = str(info["id"])
+                replica_id = str(info["replica_id"])
+                role = str(info["role"])
+                url = str(info["url"]).rstrip("/")
+
+                if role not in ("leader", "follower"):
+                    raise ValueError("Invalid replica role")
+
+                if not shard_id or not replica_id or not url:
+                    raise ValueError("Empty registration field")
+
+            except (ValueError, KeyError, TypeError):
+                return self.reply_json(
+                    400,
+                    {
+                        "error": (
+                            "expected JSON with id, "
+                            "replica_id, role and url"
+                        )
+                    },
+                )
+
             with lock:
-                shards[shard_id] = url
+                replicas = shards.setdefault(shard_id, {})
+
+                if replica_id not in replicas and len(replicas) >= N:
+                    return self.reply_json(
+                        409,
+                        {"error": "replica set is full"},
+                    )
+
+                for existing_id, replica in replicas.items():
+                    if existing_id == replica_id:
+                        continue
+
+                    if replica["url"] == url:
+                        return self.reply_json(
+                            409,
+                            {"error": "replica URL already registered"},
+                        )
+
+                    if role == "leader" and replica["role"] == "leader":
+                        return self.reply_json(
+                            409,
+                            {"error": "leader already registered"},
+                        )
+
+                replicas[replica_id] = {
+                    "url": url,
+                    "role": role,
+                }
+
                 ring.add(shard_id)
-            return self.reply_json(201, {"id": shard_id, "url": url})
+
+            return self.reply_json(
+                201,
+                {
+                    "id": shard_id,
+                    "replica_id": replica_id,
+                    "role": role,
+                    "url": url,
+                },
+            )
 
     return CoordinatorHandler
 
 
 def serve(port=PORT):
-    ring, shards, tables, lock = Ring(), {}, set(), threading.Lock()
-    server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(ring, shards, tables, lock))
+    ring = Ring()
+    shards = {}
+    tables = set()
+    lock = threading.Lock()
+
+    server = ThreadingHTTPServer(
+        ("0.0.0.0", port),
+        make_handler(ring, shards, tables, lock),
+    )
+
     server.serve_forever()
