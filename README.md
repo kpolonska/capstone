@@ -1,72 +1,229 @@
-# kv-store
+﻿# kv-store
 
-A light key-value store: a coordinator routes each request to one of two shards using a consistent-hash ring. Built in five milestones. This README covers M1 (infrastructure) and M2 (sharding).
+A lightweight distributed key-value store built in five milestones.
+This README covers M1 (infrastructure), M2 (sharding), and M3
+(replication and durability).
+
+## Architecture
+
+- One coordinator in a public subnet, listening on port 8080.
+- Two logical shards selected using a consistent-hash ring.
+- Three replicas per shard: one leader and two followers.
+- Six shard instances in private subnets, listening on port 8081.
+- Replicas distributed across two availability zones.
+- S3-backed durable event logs.
+- Asynchronous follower synchronization.
+- Quorum configuration: N=3, W=1, R=3.
+
+The coordinator routes writes to the corresponding shard leader.
+The leader persists each event to S3 before acknowledging the write.
+Followers consume events in sequence and maintain local replication
+offsets.
+
+For reads, the coordinator queries all three replicas concurrently
+and returns the response with the newest version.
 
 ## Prerequisites
-- AWS Academy Learner Lab session, region `us-east-1`. Put the session credentials in `%USERPROFILE%\.aws\credentials`. They expire after about 4 hours, so copy fresh ones each session.
-- AWS CLI v2, Git, Python 3 (for the tests).
+
+- AWS Academy Learner Lab session.
+- AWS region: us-east-1.
+- AWS CLI v2, Git, Python 3 and GitHub CLI.
+- Valid AWS session credentials in `%USERPROFILE%\.aws\credentials`.
+- AWS Session Manager plugin for internal infrastructure verification.
+- Java 11 and YCSB for benchmarking.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `infra/network.yaml` | VPC, two public and two private subnets, route tables, S3 gateway endpoint (M1, M2) |
-| `infra/app.yaml` | Coordinator (public subnet) and two shards (private subnets) (M2) |
-| `infra/iam-readonly.yaml` | Read-only IAM policy and role (M1). Its role creation is denied in the Learner Lab, so it is kept for review only |
-| `app/kvapp/` | Application code: ring, shard server, coordinator server, entry point (M2) |
+| `infra/network.yaml` | VPC, subnets, route tables and S3 gateway endpoint |
+| `infra/app.yaml` | Coordinator, six shard replicas and replication bucket |
+| `infra/iam-readonly.yaml` | Read-only IAM policy and role, retained for review |
+| `app/kvapp/` | Hash ring, coordinator, shard server and S3 event log |
 | `app/tests/` | Unit and end-to-end tests |
-| `adr/` | Architecture decision records, one per decision |
-| `openspec/changes/` | Proposals written per milestone |
-| `docs/` | Cost, quotas, AI critiques, evidence (`docs/raw/` has command output) |
+| `app/requirements.txt` | Python dependencies |
+| `.github/workflows/deploy.yml` | Automated testing and deployment |
+| `adr/` | Architecture decision records |
+| `openspec/changes/` | Milestone proposals |
+| `docs/` | Documentation, benchmarks and verification evidence |
 
-## Deploy (per session)
+## Deployment
 
-1. Network (skip if `kv-network` already exists):
-   ```powershell
-   aws cloudformation deploy --template-file infra\network.yaml --stack-name kv-network
-   ```
-   Creates the VPC and subnets. Exports the IDs that `app.yaml` imports.
+### 1. Network
 
-2. Build and upload the application code:
-   ```powershell
-   cd app
-   python -m zipfile -c app.zip kvapp
-   aws s3 cp app.zip s3://kv-code-211125386643/app.zip
-   cd ..
-   ```
-   Packages the `kvapp` package and uploads it to the code bucket. Each instance downloads the zip on first boot.
+Skip this step if the kv-network stack already exists.
 
-3. Application stack:
-   ```powershell
-   aws cloudformation deploy --template-file infra\app.yaml --stack-name kv-app
-   aws cloudformation describe-stacks --stack-name kv-app --query "Stacks[0].Outputs" --output table
-   ```
-   Creates the coordinator and two shards. The outputs give the coordinator's public IP and the shards' private IPs.
+```powershell
+aws cloudformation deploy --template-file infra/network.yaml --stack-name kv-network --region us-east-1
+```
 
-4. Register the shards with the coordinator (replace the addresses with the outputs):
-   ```powershell
-   '{"id":"a","url":"http://<SHARD_A_IP>:8081"}' | Set-Content -Encoding ascii shard-a.json
-   curl.exe -i -X POST http://<COORD_IP>:8080/shards -H "Content-Type: application/json" --data-binary "@shard-a.json"
-   ```
-   Repeat with `"id":"b"` for shard B. Registration lives in memory, so repeat it after any restart.
+### 2. Refresh GitHub credentials
+
+```powershell
+$Credentials = aws configure export-credentials --format process | ConvertFrom-Json
+
+$Credentials.AccessKeyId | gh secret set AWS_ACCESS_KEY_ID
+$Credentials.SecretAccessKey | gh secret set AWS_SECRET_ACCESS_KEY
+$Credentials.SessionToken | gh secret set AWS_SESSION_TOKEN
+```
+
+### 3. Application deployment
+
+The GitHub Actions workflow runs automatically on pushes to main.
+
+It performs the following steps:
+
+1. Install dependencies and run tests.
+2. Package the application and its dependencies.
+3. Upload the package to S3.
+4. Remove previous application instances.
+5. Verify available AWS Academy EC2 capacity.
+6. Deploy the coordinator and six replicas.
+7. Register all replicas with the coordinator.
+8. Verify registration and run a CRUD smoke test.
+
+The two-stage deployment avoids exceeding the AWS Academy
+instance limit. It introduces temporary service downtime.
+
+### 4. Retrieve deployment outputs
+
+```powershell
+aws cloudformation describe-stacks --stack-name kv-app --query "Stacks[0].Outputs" --output table
+```
 
 ## Verify
 
 ```powershell
-curl.exe http://<COORD_IP>:8080/health
-curl.exe -i -X PUT http://<COORD_IP>:8080/tables/demo
-curl.exe -i -X PUT http://<COORD_IP>:8080/tables/demo/items/hello -d "world"
-curl.exe -i http://<COORD_IP>:8080/tables/demo/items/hello
+$COORD = aws cloudformation describe-stacks --stack-name kv-app --query "Stacks[0].Outputs[?OutputKey=='CoordinatorPublicIp'].OutputValue" --output text
+
+$URL = "http://${COORD}:8080"
+
+curl.exe "$URL/health"
+curl.exe "$URL/shards"
+curl.exe -i -X PUT "$URL/tables/demo"
+curl.exe -i -X PUT "$URL/tables/demo/items/hello" -d "world"
+curl.exe -i "$URL/tables/demo/items/hello"
+curl.exe -i -X DELETE "$URL/tables/demo/items/hello"
+curl.exe -i "$URL/tables/demo/items/hello"
 ```
-The health check lists the registered shards. The last command returns `200 OK` and `world`.
+
+Expected results:
+
+- Two logical shards.
+- Three replicas per shard.
+- Quorum configuration N=3, W=1, R=3.
+- GET returns 200 and world after PUT.
+- GET returns 404 after DELETE.
 
 ## Tests
 
+Run from the repository root:
+
 ```powershell
-cd app
-python -m unittest -v tests.test_kvapp
+python -m pip install -r app/requirements.txt
+$env:PYTHONPATH = "$PWD\app"
+python -m unittest discover -s app/tests -v
 ```
-Runs the hash reference vectors, the ring balance and movement checks, and end-to-end CRUD on localhost with two in-process shards.
+
+Tests cover:
+
+- xxHash64 reference vectors.
+- Consistent-hash ring balance and movement.
+- End-to-end CRUD operations.
+- S3 event ordering and persistence.
+- Leader-only writes.
+- Follower synchronization.
+- Incremental restart recovery.
+- Quorum reads and version selection.
+- Replica unavailability.
+
+## Replication and recovery
+
+Each shard has a separate S3 event-log prefix.
+Events contain an increasing sequence number, operation,
+key and value when applicable.
+
+Followers periodically retrieve events newer than their
+last applied sequence number.
+
+Local event records allow replicas to restore their state
+and resume synchronization after a process or instance restart.
+If local state is unavailable, the replica rebuilds its state
+from the durable S3 log.
+
+Deletion events retain version information so that quorum reads
+do not return an older value after a newer deletion.
+
+## Failure behavior
+
+With N=3, W=1 and R=3:
+
+- Writes require the leader and successful event persistence.
+- Reads require valid responses from all three replicas.
+- An unavailable follower prevents quorum reads for its shard.
+- Writes can continue while a follower is unavailable.
+- Restarted followers retrieve missed events.
+- Automatic leader election is not implemented.
+
+## Benchmark results
+
+Both M2 and M3 were tested with YCSB workload A,
+10,000 records, 10,000 operations and eight client threads.
+
+| Metric | M2 | M3 |
+|---|---:|---:|
+| Load throughput (ops/sec) | 38.63 | 38.42 |
+| Workload A throughput (ops/sec) | 24.27 | 27.47 |
+| Average insert latency (ms) | 173.78 | 203.51 |
+| Average read latency (ms) | 429.06 | 372.99 |
+| Average update latency (ms) | 192.46 | 183.08 |
+| Successful operations | 100% | 100% |
+
+These are end-to-end measurements affected by internet
+latency and network variability.
+
+See [M3 benchmark comparison](docs/ycsb-m3-comparison.md)
+for detailed results and limitations.
+
+## Milestones
+
+### M1: Infrastructure
+
+- CloudFormation network infrastructure.
+- Public and private subnets across two availability zones.
+- IAM, quota and budget analysis.
+
+### M2: Sharding
+
+- Pure-Python xxHash64.
+- Consistent-hash ring with 100 virtual nodes.
+- Coordinator and two logical shards.
+- REST API and YCSB baseline.
+
+### M3: Replication and durability
+
+- Three replicas per logical shard.
+- S3-backed ordered event logs.
+- Leader-only writes.
+- Asynchronous follower synchronization.
+- Incremental recovery.
+- Version-based quorum reads.
+- Automated deployment and benchmark comparison.
+- ADR-008, ADR-009 and ADR-010.
+
+## Known limitations
+
+- No API authentication or TLS.
+- Coordinator is a single point of failure.
+- Table metadata and replica registration are held in memory.
+- No automatic leader election.
+- Strict R=3 quorum reduces read availability during failures.
+- Every quorum read contacts all three replicas, rather than
+  distributing individual read requests among replicas.
+- Follower synchronization can temporarily block local reads.
+- Event logs grow without compaction.
+- Adding a logical shard does not migrate existing keys.
+- Application redeployment introduces temporary downtime.
 
 ## Tear down
 
@@ -75,13 +232,13 @@ aws cloudformation delete-stack --stack-name kv-app
 aws cloudformation wait stack-delete-complete --stack-name kv-app
 aws cloudformation delete-stack --stack-name kv-network
 ```
-Delete `kv-app` first, because it imports values from `kv-network`. Do this at the end of every session to protect the credit.
 
-## What changed in M2
-- `app/kvapp/`: pure-Python xxHash64, a 100-virtual-node consistent-hash ring, the shard server (port 8081), and the coordinator (port 8080) with shard registration.
-- `infra/app.yaml`: three instances, security groups (coordinator open on 8080, shards only from the coordinator), and a systemd service that starts the app on boot.
-- `infra/network.yaml`: S3 gateway endpoint on the private route table, so the private instances reach S3 without internet access.
-- ADR-004 to ADR-007 and the M2 proposal.
+Delete the application stack first because it imports network
+stack values.
 
-## Known limits
-The API has no authentication, data and routing live only in memory, and adding a shard does not move existing keys. Each limit and its planned fix is listed in `docs/ai-critique.md`.
+The replication bucket is retained intentionally to preserve
+durable data. Do not delete it unless permanent data removal
+is intended.
+
+A retained replication bucket must be handled explicitly before
+recreating the application stack from scratch.
