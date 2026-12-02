@@ -15,7 +15,7 @@ Expose Prometheus-compatible metrics through /metrics
 endpoints on the coordinator and shard replicas.
 
 Prometheus will scrape all seven application instances
-every 15 seconds.
+every 5 seconds.
 
 Restrict monitoring access using security groups.
 Grafana access will require authentication.
