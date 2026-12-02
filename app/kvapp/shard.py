@@ -22,6 +22,8 @@ class ShardState:
                  local_path=None):
         self.items = {}
         self.versions = {}
+        self.timestamps = {}
+        self.last_timestamp = 0
         self.last_applied = 0
         self.lock = threading.RLock()
 
@@ -41,19 +43,39 @@ class ShardState:
 
     def apply_event(self, event):
         version = event["version"]
+        timestamp = event.get("timestamp", 0)
         key = event["key"]
+        op = event["op"]
 
         if version != self.last_applied + 1:
             raise RuntimeError("Unexpected event sequence")
 
-        if event["op"] == "PUT":
-            self.items[key] = event["value"]
-        elif event["op"] == "DELETE":
-            self.items.pop(key, None)
-        else:
+        if op not in ("PUT", "DELETE"):
             raise ValueError("Unknown operation")
 
-        self.versions[key] = version
+        if type(timestamp) is not int or timestamp < 0:
+            raise ValueError("Invalid record timestamp")
+
+        incoming = (timestamp, version)
+
+        current = (
+            self.timestamps.get(key, 0),
+            self.versions.get(key, 0),
+        )
+
+        if incoming > current:
+            if op == "PUT":
+                self.items[key] = event["value"]
+            else:
+                self.items.pop(key, None)
+
+            self.timestamps[key] = timestamp
+            self.versions[key] = version
+
+        self.last_timestamp = max(
+            self.last_timestamp, timestamp
+        )
+
         self.last_applied = version
         self.update_metrics()
 
@@ -80,6 +102,8 @@ class ShardState:
 
             self.items.clear()
             self.versions.clear()
+            self.timestamps.clear()
+            self.last_timestamp = 0
             self.last_applied = 0
             self.update_metrics()
 
@@ -164,9 +188,13 @@ class ShardState:
                 return None
 
             version = self.last_applied + 1
+            timestamp = max(
+                time.time_ns(), self.last_timestamp + 1
+            )
 
             event = {
                 "version": version,
+                "timestamp": timestamp,
                 "op": op,
                 "key": key,
             }
@@ -176,7 +204,10 @@ class ShardState:
 
             try:
                 if self.event_log is not None:
-                    self.event_log.append(version, op, key, value)
+                    self.event_log.append(
+                        version, op, key, value,
+                        timestamp=timestamp,
+                    )
 
                 self.persist_event(event)
                 self.apply_event(event)
@@ -236,9 +267,11 @@ def make_handler(state):
                     )
 
                 try:
-                    version = state.write(
-                        self.command, key, body
-                    )
+                    with state.lock:
+                        version = state.write(
+                            self.command, key, body
+                        )
+                        timestamp = state.timestamps.get(key, 0)
                 except Exception:
                     logging.exception("Shard write failed")
 
@@ -257,7 +290,10 @@ def make_handler(state):
                     200,
                     b"",
                     head=head,
-                    headers={"X-Version": version},
+                    headers={
+                        "X-Version": version,
+                        "X-Record-Timestamp": timestamp,
+                    },
                 )
 
             with state.lock:
@@ -270,8 +306,12 @@ def make_handler(state):
 
                 value = state.items.get(key)
                 version = state.versions.get(key, 0)
+                timestamp = state.timestamps.get(key, 0)
 
-            headers = {"X-Version": version}
+            headers = {
+                "X-Version": version,
+                "X-Record-Timestamp": timestamp,
+            }
 
             if value is None:
                 return self.reply_json(

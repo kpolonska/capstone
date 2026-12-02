@@ -10,11 +10,12 @@ class FakeEventLog:
         self.events = []
         self.read_offsets = []
 
-    def append(self, version, op, key, value=None):
+    def append(self, version, op, key, value=None, timestamp=0):
         event = {
             "version": version,
             "op": op,
             "key": key,
+            "timestamp": timestamp,
         }
 
         if value is not None:

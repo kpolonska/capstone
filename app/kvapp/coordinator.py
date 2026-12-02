@@ -43,25 +43,32 @@ def make_handler(ring, shards, tables, lock):
                 ) as response:
 
                     version = response.headers.get("X-Version")
+                    timestamp = response.headers.get("X-Record-Timestamp", "0")
 
                     return (
                         response.status,
                         response.read() if method == "GET" else b"",
                         int(version) if version is not None else None,
+                        int(timestamp),
                     )
 
             except urllib.error.HTTPError as e:
                 with e:
                     version = e.headers.get("X-Version")
+                    timestamp = e.headers.get("X-Record-Timestamp", "0")
 
-                    return (
-                        e.code,
-                        b"",
-                        int(version) if version is not None else None,
-                    )
+                    try:
+                        return (
+                            e.code,
+                            b"",
+                            int(version) if version is not None else None,
+                            int(timestamp),
+                        )
+                    except ValueError:
+                        return 503, b"", None, None
 
-            except (urllib.error.URLError, OSError):
-                return 503, b"", None
+            except (urllib.error.URLError, OSError, ValueError):
+                return 503, b"", None, None
 
         def _write(self, replicas, pkey, method, body):
             leaders = [
@@ -71,7 +78,7 @@ def make_handler(ring, shards, tables, lock):
             ]
 
             if len(leaders) != W:
-                return 503, b"", None
+                return 503, b"", None, None
 
             return self._forward(
                 leaders[0]["url"],
@@ -82,7 +89,7 @@ def make_handler(ring, shards, tables, lock):
 
         def _quorum_read(self, replicas, pkey, method):
             if len(replicas) != N:
-                return 503, b"", None
+                return 503, b"", None, None
 
             with ThreadPoolExecutor(max_workers=N) as executor:
                 futures = [
@@ -101,7 +108,7 @@ def make_handler(ring, shards, tables, lock):
                     try:
                         responses.append(future.result())
                     except Exception:
-                        responses.append((503, b"", None))
+                        responses.append((503, b"", None, None))
 
             valid = [
                 response
@@ -109,12 +116,17 @@ def make_handler(ring, shards, tables, lock):
                 if response[0] in (200, 404)
                 and response[2] is not None
                 and response[2] >= 0
+                and response[3] is not None
+                and response[3] >= 0
             ]
 
             if len(valid) < R:
-                return 503, b"", None
+                return 503, b"", None, None
 
-            return max(valid, key=lambda response: response[2])
+            return max(
+                valid,
+                key=lambda response: (response[3], response[2]),
+            )
 
         def _route(self, head=False):
             path = self.path.split("?", 1)[0]
@@ -190,7 +202,7 @@ def make_handler(ring, shards, tables, lock):
                 method = self.command
 
                 if method in ("PUT", "DELETE"):
-                    status, data, version = self._write(
+                    status, data, version, timestamp = self._write(
                         replicas,
                         pkey,
                         method,
@@ -198,7 +210,7 @@ def make_handler(ring, shards, tables, lock):
                     )
 
                 elif method in ("GET", "HEAD"):
-                    status, data, version = self._quorum_read(
+                    status, data, version, timestamp = self._quorum_read(
                         replicas,
                         pkey,
                         method,
@@ -222,7 +234,10 @@ def make_handler(ring, shards, tables, lock):
                     )
 
                 headers = (
-                    {"X-Version": version}
+                    {
+                        "X-Version": version,
+                        "X-Record-Timestamp": timestamp,
+                    }
                     if version is not None
                     else None
                 )

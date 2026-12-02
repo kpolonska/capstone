@@ -1,4 +1,4 @@
-import base64
+﻿import base64
 import json
 
 
@@ -11,11 +11,12 @@ class S3EventLog:
     def object_key(self, version):
         return f"{self.prefix}{version:020d}.json"
 
-    def append(self, version, op, key, value=None):
+    def append(self, version, op, key, value=None, timestamp=0):
         event = {
             "version": version,
             "op": op,
             "key": key,
+            "timestamp": timestamp,
         }
 
         if value is not None:
@@ -63,6 +64,8 @@ class S3EventLog:
                         f"Expected event {expected}, "
                         f"got {event['version']}"
                     )
+
+                event.setdefault("timestamp", 0)
 
                 if "value" in event:
                     event["value"] = base64.b64decode(

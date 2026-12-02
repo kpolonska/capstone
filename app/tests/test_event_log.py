@@ -30,6 +30,7 @@ class EventLogTest(unittest.TestCase):
             "version": 1,
             "op": "PUT",
             "key": "users/alice",
+            "timestamp": 123456789,
             "value": "aGVsbG8=",
         }
 
@@ -46,7 +47,10 @@ class EventLogTest(unittest.TestCase):
                 },
             )
 
-            self.log.append(1, "PUT", "users/alice", b"hello")
+            self.log.append(
+                1, "PUT", "users/alice", b"hello",
+                timestamp=123456789,
+            )
             stub.assert_no_pending_responses()
 
     def test_read_after(self):
@@ -92,6 +96,7 @@ class EventLogTest(unittest.TestCase):
 
             self.assertEqual(len(events), 1)
             self.assertEqual(events[0]["version"], 2)
+            self.assertEqual(events[0]["timestamp"], 0)
             self.assertEqual(events[0]["value"], b"hello")
             stub.assert_no_pending_responses()
 
