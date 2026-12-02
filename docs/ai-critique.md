@@ -1,4 +1,4 @@
-# AI critique of the M1 infrastructure
+﻿# AI critique of the M1 infrastructure
 
 |#|Severity|Finding|Why it matters|Suggested fix|
 |-|-|-|-|-|
@@ -91,4 +91,88 @@ semantics and shard rebalancing remain unresolved.
 
 The observed YCSB throughput improvement is not evidence that
 replication itself improves performance.
+
+
+## M4: monitoring and failure handling
+
+|#|Severity|Finding|Why it matters|Suggested fix|
+|-|-|-|-|-|
+|1|High|Coordinator metadata remains volatile.|An actual lab restart required manual replica registration and table recreation.|Persist coordinator metadata and automate registration recovery.|
+|2|High|MCP authorization is enforced only by the local adapter.|Direct REST access can bypass agent restrictions.|Implement server-side authentication and authorization.|
+|3|High|Strict R=3 quorum limits read availability.|During follower failure, only 6 of 20 reads succeeded.|Evaluate alternative quorum configurations with stronger write acknowledgments.|
+|4|Medium|Node failure detection exceeded the SLO.|The observed detection time was 62 seconds against a 60-second target.|Measure detection automatically and adjust alert evaluation settings if necessary.|
+|5|Medium|Timestamp-based LWW does not represent causal relationships.|Independent concurrent writers could produce ambiguous conflict ordering.|Consider vector clocks if multi-leader replication is introduced.|
+|6|Medium|Monitoring relies on one EC2 instance.|Monitoring becomes unavailable if that instance fails.|Introduce redundant monitoring or external availability checks.|
+|7|Medium|Replication lag measurements can miss short delays.|Events may be discovered and applied between Prometheus scrapes.|Combine pending-event age, sequence lag and synchronization freshness.|
+|8|Medium|SLO verification uses short experimental workloads.|Successful smoke tests do not demonstrate sustained reliability.|Run longer controlled workloads and repeat failure experiments.|
+|9|Medium|External alert notifications are not configured.|Operators must inspect Grafana to notice firing alerts.|Configure a notification contact point.|
+|10|Low|CloudFormation public IP outputs become stale after instance restarts.|Clients may attempt to connect to an obsolete coordinator address.|Discover the current public IP through the EC2 API.|
+
+## Status (M4)
+
+### Previous findings addressed
+
+- Structured request logging and trace propagation.
+- Visibility into request latency, throughput and errors.
+- Replica health and replication lag monitoring.
+- Failure detection through Grafana alerting.
+- Deterministic timestamp-based conflict resolution.
+
+### Verified behavior
+
+- All 27 automated tests passed.
+- All seven application nodes monitored.
+- All six replicas ready after deployment.
+- Five alert rules configured.
+- Node-down alert triggered during a follower failure.
+- All 20 test records recovered correctly after restart.
+- Increasing record timestamps verified through the REST API.
+- Stale writes rejected.
+- Stale writes cannot resurrect deleted records.
+- All four MCP tools discovered and exercised.
+- Unauthorized MCP deletion rejected.
+- Authorized MCP deletion successful.
+- Coordinator registration restored after lab restart.
+
+### Proposed responses to the AI critique
+
+Finding 1: Accept.
+
+The lab restart demonstrated that volatile coordinator
+metadata is a real recovery limitation. A manual recovery
+procedure is documented. Automatic recovery remains
+a future architectural improvement.
+
+Finding 3: Accept the trade-off.
+
+With N=3 and W=1, R=3 is required to satisfy R+W>N.
+Reducing R independently would remove guaranteed quorum
+overlap. The current design prioritizes consistency
+over read availability.
+
+Finding 5: Retain the current design.
+
+The architecture has one leader per logical shard.
+Independent concurrent writers are not supported.
+Monotonically increasing timestamps and deterministic
+sequence-based tie-breaking are sufficient for this model.
+
+### Remaining limitations
+
+Coordinator persistence, API authentication, automatic
+leader election, monitoring redundancy and log compaction
+remain unresolved.
+
+The failure detection target was not demonstrated.
+Sustained SLO compliance has not been established.
+
+ADR-014 records a design discussed before implementation,
+but the ADR file itself was committed retrospectively.
+
+### AI review transcript
+
+Model: ChatGPT (GPT-6.2).
+
+Transcript: 
+
 
