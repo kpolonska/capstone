@@ -156,12 +156,93 @@ jobs:
           }
 
           echo "coord=$(get CoordinatorPublicIp)" >> "$GITHUB_OUTPUT"
+          echo "coord_private=$(get CoordinatorPrivateIp)" >> "$GITHUB_OUTPUT"
           echo "shard_a=$(get ShardAPrivateIp)" >> "$GITHUB_OUTPUT"
           echo "shard_a_f1=$(get ShardAFollower1PrivateIp)" >> "$GITHUB_OUTPUT"
           echo "shard_a_f2=$(get ShardAFollower2PrivateIp)" >> "$GITHUB_OUTPUT"
           echo "shard_b=$(get ShardBPrivateIp)" >> "$GITHUB_OUTPUT"
           echo "shard_b_f1=$(get ShardBFollower1PrivateIp)" >> "$GITHUB_OUTPUT"
           echo "shard_b_f2=$(get ShardBFollower2PrivateIp)" >> "$GITHUB_OUTPUT"
+
+      - name: Update Prometheus monitoring targets
+        env:
+          COORD_PRIVATE: ${{ steps.out.outputs.coord_private }}
+          SHARD_A: ${{ steps.out.outputs.shard_a }}
+          SHARD_A_F1: ${{ steps.out.outputs.shard_a_f1 }}
+          SHARD_A_F2: ${{ steps.out.outputs.shard_a_f2 }}
+          SHARD_B: ${{ steps.out.outputs.shard_b }}
+          SHARD_B_F1: ${{ steps.out.outputs.shard_b_f1 }}
+          SHARD_B_F2: ${{ steps.out.outputs.shard_b_f2 }}
+        run: |
+          python <<'PY'
+          import os
+          import json
+          import base64
+          import ipaddress
+
+          nodes = [
+              ("COORD_PRIVATE", "coordinator", "none", "coordinator"),
+              ("SHARD_A", "a-leader", "a", "leader"),
+              ("SHARD_A_F1", "a-follower1", "a", "follower"),
+              ("SHARD_A_F2", "a-follower2", "a", "follower"),
+              ("SHARD_B", "b-leader", "b", "leader"),
+              ("SHARD_B_F1", "b-follower1", "b", "follower"),
+              ("SHARD_B_F2", "b-follower2", "b", "follower"),
+          ]
+
+          targets = []
+
+          for env, node, shard, role in nodes:
+              ip = str(ipaddress.IPv4Address(os.environ[env]))
+
+              targets.append({
+                  "targets": [f"{ip}:9100"],
+                  "labels": {
+                      "instance": node,
+                      "node": node,
+                      "shard": shard,
+                      "role": role,
+                  },
+              })
+
+          print(json.dumps(targets, indent=2))
+
+          encoded = base64.b64encode(
+              json.dumps(targets).encode()
+          ).decode()
+
+          commands = [
+              "set -eu",
+              f"echo '{encoded}' | base64 -d > /etc/prometheus/targets/kv.json.tmp",
+              "chmod 644 /etc/prometheus/targets/kv.json.tmp",
+              "mv /etc/prometheus/targets/kv.json.tmp /etc/prometheus/targets/kv.json",
+              "cat /etc/prometheus/targets/kv.json",
+          ]
+
+          with open("monitoring-command.json", "w") as f:
+              json.dump({"commands": commands}, f)
+          PY
+
+          MONITOR=$(aws cloudformation describe-stacks \
+            --stack-name kv-monitoring \
+            --query "Stacks[0].Outputs[?OutputKey=='MonitoringInstanceId'].OutputValue" \
+            --output text)
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$MONITOR" \
+            --document-name AWS-RunShellScript \
+            --parameters file://monitoring-command.json \
+            --query "Command.CommandId" \
+            --output text)
+
+          aws ssm wait command-executed \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$MONITOR"
+
+          aws ssm get-command-invocation \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$MONITOR" \
+            --query "{Status:Status,Output:StandardOutputContent,Errors:StandardErrorContent}"
 
       - name: Wait for the coordinator
         env:

@@ -24,6 +24,10 @@ Resources:
       VpcId: !ImportValue kv-network-VpcId
       SecurityGroupIngress:
         - IpProtocol: tcp
+          FromPort: 9100
+          ToPort: 9100
+          SourceSecurityGroupId: !ImportValue kv-monitoring-SecurityGroupId
+        - IpProtocol: tcp
           FromPort: 8080
           ToPort: 8080
           CidrIp: 0.0.0.0/0
@@ -35,6 +39,10 @@ Resources:
       GroupDescription: Shard API, reachable only from the coordinator
       VpcId: !ImportValue kv-network-VpcId
       SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 9100
+          ToPort: 9100
+          SourceSecurityGroupId: !ImportValue kv-monitoring-SecurityGroupId
         - IpProtocol: tcp
           FromPort: 8081
           ToPort: 8081
@@ -301,6 +309,8 @@ Resources:
 Outputs:
   CoordinatorPublicIp:
     Value: !GetAtt Coordinator.PublicIp
+  CoordinatorPrivateIp:
+    Value: !GetAtt Coordinator.PrivateIp
   ReplicationBucketName:
     Value: !Ref ReplicationBucket
   ShardAPrivateIp:

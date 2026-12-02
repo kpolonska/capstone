@@ -1,0 +1,182 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: KV store monitoring - Prometheus and Grafana
+
+Parameters:
+  InstanceProfileName:
+    Type: String
+    Default: LabInstanceProfile
+
+  MonitoringInstanceType:
+    Type: String
+    Default: t3.small
+
+Resources:
+  MonitoringSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Monitoring server with SSM-only access
+      VpcId: !ImportValue kv-network-VpcId
+      Tags:
+        - Key: Name
+          Value: kv-monitoring-sg
+
+  MonitoringServer:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref MonitoringInstanceType
+      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      IamInstanceProfile: !Ref InstanceProfileName
+      SubnetId: !ImportValue kv-network-PublicSubnetA
+      SecurityGroupIds:
+        - !Ref MonitoringSG
+
+      MetadataOptions:
+        HttpTokens: required
+
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -euxo pipefail
+
+          dnf install -y wget tar gzip
+
+          # Install Prometheus
+          PROM_VERSION=3.5.0
+
+          wget -q \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROM_VERSION}/prometheus-${PROM_VERSION}.linux-amd64.tar.gz" \
+            -O /tmp/prometheus.tar.gz
+
+          tar -xzf /tmp/prometheus.tar.gz -C /tmp
+
+          useradd --system --no-create-home \
+            --shell /sbin/nologin prometheus
+
+          mkdir -p /etc/prometheus
+          mkdir -p /var/lib/prometheus
+          mkdir -p /etc/prometheus/targets
+
+          install -m 755 \
+            /tmp/prometheus-${PROM_VERSION}.linux-amd64/prometheus \
+            /usr/local/bin/prometheus
+
+          install -m 755 \
+            /tmp/prometheus-${PROM_VERSION}.linux-amd64/promtool \
+            /usr/local/bin/promtool
+
+          chown -R prometheus:prometheus /var/lib/prometheus
+
+          echo '[]' > /etc/prometheus/targets/kv.json
+
+          cat > /etc/prometheus/prometheus.yml <<'CONFIG'
+          global:
+            scrape_interval: 5s
+            scrape_timeout: 3s
+            evaluation_interval: 5s
+
+          scrape_configs:
+            - job_name: prometheus
+              static_configs:
+                - targets: ['127.0.0.1:9090']
+
+            - job_name: kv
+              file_sd_configs:
+                - files:
+                    - /etc/prometheus/targets/kv.json
+                  refresh_interval: 5s
+          CONFIG
+
+          cat > /etc/systemd/system/prometheus.service <<'UNIT'
+          [Unit]
+          Description=Prometheus
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          User=prometheus
+          Group=prometheus
+          ExecStart=/usr/local/bin/prometheus \
+            --config.file=/etc/prometheus/prometheus.yml \
+            --storage.tsdb.path=/var/lib/prometheus \
+            --storage.tsdb.retention.time=7d \
+            --storage.tsdb.retention.size=8GB \
+            --web.listen-address=127.0.0.1:9090
+          Restart=always
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+
+          promtool check config /etc/prometheus/prometheus.yml
+
+          systemctl daemon-reload
+          systemctl enable --now prometheus
+
+          # Install Grafana
+          rpm --import https://rpm.grafana.com/gpg.key
+
+          cat > /etc/yum.repos.d/grafana.repo <<'REPO'
+          [grafana]
+          name=grafana
+          baseurl=https://rpm.grafana.com
+          enabled=1
+          gpgcheck=1
+          gpgkey=https://rpm.grafana.com/gpg.key
+          sslverify=1
+          REPO
+
+          dnf install -y grafana
+
+          mkdir -p /etc/systemd/system/grafana-server.service.d
+
+          cat > /etc/systemd/system/grafana-server.service.d/override.conf <<'UNIT'
+          [Service]
+          Environment=GF_SERVER_HTTP_ADDR=127.0.0.1
+          Environment=GF_AUTH_ANONYMOUS_ENABLED=false
+          Environment=GF_USERS_ALLOW_SIGN_UP=false
+          UNIT
+
+          mkdir -p /etc/grafana/provisioning/datasources
+
+          cat > /etc/grafana/provisioning/datasources/prometheus.yaml <<'CONFIG'
+          apiVersion: 1
+
+          datasources:
+            - name: Prometheus
+              uid: prometheus
+              type: prometheus
+              access: proxy
+              url: http://127.0.0.1:9090
+              isDefault: true
+              editable: false
+          CONFIG
+
+          systemctl daemon-reload
+          systemctl enable --now grafana-server
+
+          echo "Monitoring installation completed"
+
+      Tags:
+        - Key: Name
+          Value: kv-monitoring
+
+Outputs:
+  MonitoringInstanceId:
+    Value: !Ref MonitoringServer
+
+  MonitoringPrivateIp:
+    Value: !GetAtt MonitoringServer.PrivateIp
+
+  MonitoringSecurityGroupId:
+    Value: !Ref MonitoringSG
+    Export:
+      Name: !Sub '${AWS::StackName}-SecurityGroupId'
