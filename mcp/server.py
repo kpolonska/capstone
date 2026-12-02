@@ -12,6 +12,9 @@ BASE_URL = os.environ["KV_COORDINATOR_URL"].rstrip("/")
 TABLE = os.environ.get("KV_MCP_TABLE", "mcp-agent")
 ALLOW_DELETE = os.environ.get("KV_MCP_ALLOW_DELETE", "false").lower() == "true"
 
+if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", TABLE):
+    raise ValueError("Invalid configured table name")
+
 TIMEOUT = 10
 MAX_VALUE_BYTES = 65536
 
@@ -22,6 +25,13 @@ def validate_key(key):
 
 
 def request(method, key=None, value=None):
+    if key is not None:
+        validate_key(key)
+
+        status, body = request("PUT")
+        if status != 200:
+            return status, body
+
     url = f"{BASE_URL}/tables/{quote(TABLE, safe='')}"
 
     if key is not None:
@@ -77,11 +87,6 @@ def create(key: str, value: str) -> dict:
 
     if len(data) > MAX_VALUE_BYTES:
         raise ValueError("Value exceeds 64 KiB")
-
-    status, _ = request("PUT")
-
-    if status != 200:
-        return failure(status)
 
     status, _ = request("PUT", key, data)
 
@@ -139,3 +144,4 @@ def delete(key: str) -> dict:
 
 if __name__ == "__main__":
     server.run(transport="stdio")
+
