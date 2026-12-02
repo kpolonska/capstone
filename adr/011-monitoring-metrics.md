@@ -1,4 +1,4 @@
-﻿# ADR-011: Monitoring architecture and metrics
+# ADR-011: Monitoring architecture and metrics
 
 ## Decision
 
@@ -70,3 +70,13 @@ processing and disappear if the coordinator failed.
 The EC2 dry-run authorization check succeeded.
 Actual provisioning and monitoring resource usage
 must still be verified.
+
+## Metrics endpoint isolation
+
+Expose /metrics on a dedicated TCP port (9100)
+within each existing application process.
+Restrict access to the monitoring server through
+AWS security groups.
+
+Keep application ports 8080 and 8081 unchanged.
+Metrics collection must not perform S3 requests.
