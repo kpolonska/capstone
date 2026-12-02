@@ -64,12 +64,11 @@ processing and disappear if the coordinator failed.
   failures.
 - Metrics can be reused for M5 autoscaling.
 - The monitoring server itself is a single point of failure.
-- A 15-second scrape interval limits detection granularity.
+- A 5-second scrape interval limits detection granularity.
 - Percentiles calculated from histograms are estimates.
 
-The EC2 dry-run authorization check succeeded.
-Actual provisioning and monitoring resource usage
-must still be verified.
+Monitoring infrastructure was successfully deployed.
+All seven application targets were verified.
 
 ## Metrics endpoint isolation
 
@@ -80,3 +79,19 @@ AWS security groups.
 
 Keep application ports 8080 and 8081 unchanged.
 Metrics collection must not perform S3 requests.
+
+
+## Infrastructure and configuration lifecycle
+
+- Separate CloudFormation stack: kv-monitoring.
+- Prometheus scrape interval: 5 seconds.
+- Prometheus scrape timeout: 3 seconds.
+- Grafana alert evaluation interval: 10 seconds.
+- Prometheus targets updated automatically through CI/CD.
+- Dashboard and alert configurations stored in Git.
+- Configuration provisioning through AWS SSM.
+- Prometheus retention: 7 days, limited to 8 GB.
+- Grafana access through authenticated SSM port forwarding.
+
+The separate stack preserves monitoring history during
+application redeployments.
