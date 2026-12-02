@@ -2,7 +2,7 @@
 
 A lightweight distributed key-value store built in five milestones.
 This README covers M1 (infrastructure), M2 (sharding), and M3
-(replication and durability).
+(replication and durability), and M4 (monitoring and failure handling).
 
 ## Architecture
 
@@ -14,6 +14,9 @@ This README covers M1 (infrastructure), M2 (sharding), and M3
 - S3-backed durable event logs.
 - Asynchronous follower synchronization.
 - Quorum configuration: N=3, W=1, R=3.
+- One dedicated monitoring instance running Prometheus and Grafana.
+- Timestamp-based Last-Write-Wins conflict resolution.
+- Local MCP server for AI agent access.
 
 The coordinator routes writes to the corresponding shard leader.
 The leader persists each event to S3 before acknowledging the write.
@@ -21,7 +24,7 @@ Followers consume events in sequence and maintain local replication
 offsets.
 
 For reads, the coordinator queries all three replicas concurrently
-and returns the response with the newest version.
+and returns the response with the newest record timestamp, using the event sequence as a tie-breaker.
 
 ## Prerequisites
 
@@ -57,7 +60,24 @@ Skip this step if the kv-network stack already exists.
 aws cloudformation deploy --template-file infra/network.yaml --stack-name kv-network --region us-east-1
 ```
 
-### 2. Refresh GitHub credentials
+### 2. Monitoring infrastructure
+
+Deploy before the application stack:
+
+```powershell
+aws cloudformation deploy --template-file infra/monitoring.yaml --stack-name kv-monitoring --region us-east-1
+```
+
+Wait until the monitoring instance is available through SSM
+and its initialization has completed.
+
+Provision dashboards and alerting rules:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File monitoring/provision.ps1
+```
+
+### 3. Refresh GitHub credentials
 
 ```powershell
 $Credentials = aws configure export-credentials --format process | ConvertFrom-Json
@@ -67,7 +87,7 @@ $Credentials.SecretAccessKey | gh secret set AWS_SECRET_ACCESS_KEY
 $Credentials.SessionToken | gh secret set AWS_SESSION_TOKEN
 ```
 
-### 3. Application deployment
+### 4. Application deployment
 
 The GitHub Actions workflow runs automatically on pushes to main.
 
@@ -79,13 +99,14 @@ It performs the following steps:
 4. Remove previous application instances.
 5. Verify available AWS Academy EC2 capacity.
 6. Deploy the coordinator and six replicas.
-7. Register all replicas with the coordinator.
-8. Verify registration and run a CRUD smoke test.
+7. Update Prometheus monitoring targets.
+8. Register all replicas with the coordinator.
+9. Verify registration and run a CRUD smoke test.
 
 The two-stage deployment avoids exceeding the AWS Academy
 instance limit. It introduces temporary service downtime.
 
-### 4. Retrieve deployment outputs
+### 5. Retrieve deployment outputs
 
 ```powershell
 aws cloudformation describe-stacks --stack-name kv-app --query "Stacks[0].Outputs" --output table
@@ -94,7 +115,7 @@ aws cloudformation describe-stacks --stack-name kv-app --query "Stacks[0].Output
 ## Verify
 
 ```powershell
-$COORD = aws cloudformation describe-stacks --stack-name kv-app --query "Stacks[0].Outputs[?OutputKey=='CoordinatorPublicIp'].OutputValue" --output text
+$COORD = aws ec2 describe-instances --region us-east-1 --filters "Name=tag:Name,Values=kv-coordinator" "Name=instance-state-name,Values=running" --query "Reservations[0].Instances[0].PublicIpAddress" --output text
 
 $URL = "http://${COORD}:8080"
 
@@ -211,6 +232,30 @@ for detailed results and limitations.
 - Automated deployment and benchmark comparison.
 - ADR-008, ADR-009 and ADR-010.
 
+### M4: Monitoring and failure handling
+
+- Prometheus metrics collection on all seven application nodes.
+- Grafana dashboard and five alert rules.
+- Structured JSON logging with propagated trace IDs.
+- Timestamp-based Last-Write-Wins conflict resolution.
+- Versioned deletion markers.
+- MCP tools with restricted agent permissions.
+- Verified follower failure and recovery.
+- ADR-011 through ADR-014.
+
+## M4 verification
+
+See [M4 verification](docs/m4-verification.md).
+
+See [Monitoring verification](docs/m4-monitoring-verification.md)
+for SLOs, alerting and failure experiment results.
+
+See [Recovery procedure](docs/m4-recovery.md)
+for restoring access after an AWS Academy session restart.
+
+See [MCP documentation](mcp/README.md)
+for installation, configuration and demonstration.
+
 ## Known limitations
 
 - No API authentication or TLS.
@@ -224,16 +269,23 @@ for detailed results and limitations.
 - Event logs grow without compaction.
 - Adding a logical shard does not migrate existing keys.
 - Application redeployment introduces temporary downtime.
+- Monitoring uses one dedicated instance.
+- CloudFormation public IP outputs can become stale after EC2 restarts.
+- Coordinator registration and table metadata require restoration after restart.
+- MCP authorization does not protect direct REST access.
+- Alert notifications to external services are not configured.
 
 ## Tear down
 
 ```powershell
 aws cloudformation delete-stack --stack-name kv-app
 aws cloudformation wait stack-delete-complete --stack-name kv-app
+aws cloudformation delete-stack --stack-name kv-monitoring
+aws cloudformation wait stack-delete-complete --stack-name kv-monitoring
 aws cloudformation delete-stack --stack-name kv-network
 ```
 
-Delete the application stack first because it imports network
+Delete the application stack first because it imports monitoring and network
 stack values.
 
 The replication bucket is retained intentionally to preserve
@@ -242,3 +294,4 @@ is intended.
 
 A retained replication bucket must be handled explicitly before
 recreating the application stack from scratch.
+
