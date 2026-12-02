@@ -10,6 +10,7 @@ from http.server import ThreadingHTTPServer
 from urllib.parse import quote, unquote
 
 from .common import Base
+from .metrics import Metrics
 from .ring import Ring
 
 PORT = 8080
@@ -21,13 +22,19 @@ R = 3
 
 
 def make_handler(ring, shards, tables, lock):
+    registry = Metrics()
+
     class CoordinatorHandler(Base):
+        metrics = registry
+        node_type = "coordinator"
+
 
         def _forward(self, shard_url, pkey, method, body=None):
             req = urllib.request.Request(
                 f"{shard_url}/data/{quote(pkey, safe='')}",
                 data=body,
                 method=method,
+                headers={"X-Trace-ID": self.trace_id},
             )
 
             try:
@@ -347,9 +354,13 @@ def serve(port=PORT):
     tables = set()
     lock = threading.Lock()
 
+    handler = make_handler(ring, shards, tables, lock)
+
     server = ThreadingHTTPServer(
         ("0.0.0.0", port),
-        make_handler(ring, shards, tables, lock),
+        handler,
     )
+
+    handler.metrics.start_server()
 
     server.serve_forever()

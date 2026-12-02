@@ -11,6 +11,7 @@ from http.server import ThreadingHTTPServer
 from urllib.parse import unquote
 
 from .common import Base
+from .metrics import Metrics
 from .event_log import S3EventLog
 
 PORT = 8081
@@ -28,6 +29,15 @@ class ShardState:
         self.is_leader = is_leader
         self.local_path = local_path
         self.write_failed = False
+        self.metrics = Metrics()
+        self.update_metrics()
+
+    def update_metrics(self):
+        self.metrics.update_replica(
+            records=len(self.items),
+            last_applied=self.last_applied,
+            ready=not self.write_failed,
+        )
 
     def apply_event(self, event):
         version = event["version"]
@@ -45,6 +55,7 @@ class ShardState:
 
         self.versions[key] = version
         self.last_applied = version
+        self.update_metrics()
 
     def persist_event(self, event):
         if self.local_path is None:
@@ -65,10 +76,12 @@ class ShardState:
     def restore(self):
         with self.lock:
             self.write_failed = True
+            self.update_metrics()
 
             self.items.clear()
             self.versions.clear()
             self.last_applied = 0
+            self.update_metrics()
 
             if self.local_path and os.path.exists(self.local_path):
                 with open(self.local_path, "rb+") as f:
@@ -95,6 +108,15 @@ class ShardState:
 
             self.synchronize()
             self.write_failed = False
+            self.update_metrics()
+
+    def observe_pending_event(self, timestamp):
+        if timestamp is None:
+            self.metrics.lag_known.set(0)
+            return
+
+        self.metrics.pending_since.set(timestamp)
+        self.metrics.lag_known.set(1)
 
     def synchronize(self):
         if self.event_log is None:
@@ -102,14 +124,29 @@ class ShardState:
 
         with self.lock:
             try:
-                for event in self.event_log.read_after(
-                    self.last_applied
-                ):
+                if isinstance(self.event_log, S3EventLog):
+                    events = self.event_log.read_after(
+                        self.last_applied,
+                        on_pending=self.observe_pending_event,
+                    )
+                else:
+                    events = self.event_log.read_after(
+                        self.last_applied
+                    )
+
+                for event in events:
                     self.persist_event(event)
                     self.apply_event(event)
 
+                self.metrics.pending_since.set(0)
+                self.metrics.lag_known.set(1)
+                self.metrics.last_sync_timestamp.set(time.time())
+
             except Exception:
                 self.write_failed = True
+                self.metrics.replication_errors.inc()
+                self.metrics.lag_known.set(0)
+                self.update_metrics()
                 raise
 
     def write(self, op, key, value=None):
@@ -146,6 +183,7 @@ class ShardState:
 
             except Exception:
                 self.write_failed = True
+                self.update_metrics()
                 raise
 
             return version
@@ -153,6 +191,9 @@ class ShardState:
 
 def make_handler(state):
     class ShardHandler(Base):
+        metrics = state.metrics
+        node_type = "shard-leader" if state.is_leader else "shard-follower"
+
         def _key(self):
             if not self.path.startswith("/data/"):
                 return None
@@ -317,5 +358,7 @@ def serve(port=PORT):
         ("0.0.0.0", port),
         make_handler(state),
     )
+
+    state.metrics.start_server()
 
     server.serve_forever()

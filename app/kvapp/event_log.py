@@ -29,7 +29,7 @@ class S3EventLog:
             IfNoneMatch="*",
         )
 
-    def read_after(self, version):
+    def read_after(self, version, on_pending=None):
         paginator = self.client.get_paginator("list_objects_v2")
 
         pages = paginator.paginate(
@@ -42,6 +42,14 @@ class S3EventLog:
 
         for page in pages:
             for obj in page.get("Contents", []):
+                if on_pending is not None:
+                    modified = obj.get("LastModified")
+                    on_pending(
+                        modified.timestamp()
+                        if modified is not None
+                        else None
+                    )
+
                 response = self.client.get_object(
                     Bucket=self.bucket,
                     Key=obj["Key"],
