@@ -20,28 +20,46 @@ and quorum configuration N=3, W=1, R=3.
 
 ## Results
 
-| Metric | M2 | M3 | Change |
-|---|---:|---:|---:|
-| Load throughput (ops/sec) | 38.63 | 38.42 | -0.55% |
-| Workload A throughput (ops/sec) | 24.27 | 27.47 | +13.18% |
-| Load duration (s) | 258.87 | 260.31 | +0.55% |
-| Workload A duration (s) | 412.05 | 364.06 | -11.65% |
-| INSERT average (ms) | 173.78 | 203.51 | +17.10% |
-| INSERT p50 (ms) | 173.31 | 196.61 | |
-| INSERT p95 (ms) | 205.06 | 269.06 | +31.21% |
-| INSERT p99 (ms) | 570.88 | 323.07 | -43.41% |
-| READ average (ms) | 429.06 | 372.99 | -13.07% |
-| READ p50 (ms) | 398.85 | 343.55 | |
-| READ p95 (ms) | 797.70 | 527.87 | -33.83% |
-| READ p99 (ms) | 854.53 | 638.98 | -25.22% |
-| UPDATE average (ms) | 192.46 | 183.08 | -4.87% |
-| UPDATE p50 (ms) | 176.00 | 174.08 | |
-| UPDATE p95 (ms) | 209.79 | 222.46 | +6.04% |
-| UPDATE p99 (ms) | 585.73 | 270.85 | -53.76% |
-| Successful inserts | 10000 | 10000 | |
-| Successful reads | 4969 | 4912 | |
-| Successful updates | 5031 | 5088 | |
-| Success rate | 100% | 100% | Unchanged |
+### Throughput and duration
+
+| Metric                      |     M2 |     M3 |  Change |
+|-----------------------------|-------:|-------:|--------:|
+| Load throughput (ops/s)     |  38.63 |  38.42 |  -0.55% |
+| Load duration (s)           | 258.87 | 260.31 |  +0.55% |
+| Workload throughput (ops/s) |  24.27 |  27.47 | +13.18% |
+| Workload duration (s)       | 412.05 | 364.06 | -11.65% |
+
+### Latency
+
+| Operation | Metric  | M2 (ms) | M3 (ms) |  Change |
+|-----------|---------|--------:|--------:|--------:|
+| INSERT    | Average |  173.78 |  203.51 | +17.10% |
+|           | p50     |  173.31 |  196.61 | +13.45% |
+|           | p95     |  205.06 |  269.06 | +31.21% |
+|           | p99     |  570.88 |  323.07 | -43.41% |
+| READ      | Average |  429.06 |  372.99 | -13.07% |
+|           | p50     |  398.85 |  343.55 | -13.87% |
+|           | p95     |  797.70 |  527.87 | -33.83% |
+|           | p99     |  854.53 |  638.98 | -25.22% |
+| UPDATE    | Average |  192.46 |  183.08 |  -4.87% |
+|           | p50     |  176.00 |  174.08 |  -1.09% |
+|           | p95     |  209.79 |  222.46 |  +6.04% |
+|           | p99     |  585.73 |  270.85 | -53.76% |
+
+### Reliability
+
+| Metric             |     M2 |     M3 |
+|--------------------|-------:|-------:|
+| Successful inserts | 10,000 | 10,000 |
+| Successful reads   |  4,969 |  4,912 |
+| Successful updates |  5,031 |  5,088 |
+| Failed operations  |      0 |      0 |
+| Success rate       |   100% |   100% |
+
+Percentage change = (M3 - M2) / M2 * 100.
+
+Lower latency and duration are better.
+Higher throughput and success rate are better.
 
 ## Analysis
 
@@ -87,3 +105,4 @@ M2:
 M3:
 - raw/ycsb-m3-load-a.txt
 - raw/ycsb-m3-run-a.txt
+
