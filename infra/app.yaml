@@ -85,7 +85,7 @@ Resources:
           #!/bin/bash
           # code-version: ${CodeVersion}
           dnf install -y python3
-          aws s3 cp s3://${CodeBucket}/app.zip /opt/app.zip
+          aws s3 cp s3://${CodeBucket}/releases/${CodeVersion}/app.zip /opt/app.zip
           python3 -m zipfile -e /opt/app.zip /opt/kv
           cat > /etc/systemd/system/kv.service <<'UNIT'
           [Unit]
@@ -116,7 +116,7 @@ Resources:
           #!/bin/bash
           # code-version: ${CodeVersion}
           dnf install -y python3
-          aws s3 cp s3://${CodeBucket}/app.zip /opt/app.zip
+          aws s3 cp s3://${CodeBucket}/releases/${CodeVersion}/app.zip /opt/app.zip
           python3 -m zipfile -e /opt/app.zip /opt/kv
           cat > /etc/systemd/system/kv.service <<'UNIT'
           [Unit]
@@ -151,7 +151,7 @@ Resources:
           #!/bin/bash
           # code-version: ${CodeVersion}
           dnf install -y python3
-          aws s3 cp s3://${CodeBucket}/app.zip /opt/app.zip
+          aws s3 cp s3://${CodeBucket}/releases/${CodeVersion}/app.zip /opt/app.zip
           python3 -m zipfile -e /opt/app.zip /opt/kv
           cat > /etc/systemd/system/kv.service <<'UNIT'
           [Unit]
@@ -186,7 +186,7 @@ Resources:
           #!/bin/bash
           # code-version: ${CodeVersion}
           dnf install -y python3
-          aws s3 cp s3://${CodeBucket}/app.zip /opt/app.zip
+          aws s3 cp s3://${CodeBucket}/releases/${CodeVersion}/app.zip /opt/app.zip
           python3 -m zipfile -e /opt/app.zip /opt/kv
           cat > /etc/systemd/system/kv.service <<'UNIT'
           [Unit]
@@ -222,7 +222,7 @@ Resources:
           #!/bin/bash
           # code-version: ${CodeVersion}
           dnf install -y python3
-          aws s3 cp s3://${CodeBucket}/app.zip /opt/app.zip
+          aws s3 cp s3://${CodeBucket}/releases/${CodeVersion}/app.zip /opt/app.zip
           python3 -m zipfile -e /opt/app.zip /opt/kv
           cat > /etc/systemd/system/kv.service <<'UNIT'
           [Unit]
@@ -258,7 +258,7 @@ Resources:
           #!/bin/bash
           # code-version: ${CodeVersion}
           dnf install -y python3
-          aws s3 cp s3://${CodeBucket}/app.zip /opt/app.zip
+          aws s3 cp s3://${CodeBucket}/releases/${CodeVersion}/app.zip /opt/app.zip
           python3 -m zipfile -e /opt/app.zip /opt/kv
           cat > /etc/systemd/system/kv.service <<'UNIT'
           [Unit]
@@ -294,7 +294,7 @@ Resources:
           #!/bin/bash
           # code-version: ${CodeVersion}
           dnf install -y python3
-          aws s3 cp s3://${CodeBucket}/app.zip /opt/app.zip
+          aws s3 cp s3://${CodeBucket}/releases/${CodeVersion}/app.zip /opt/app.zip
           python3 -m zipfile -e /opt/app.zip /opt/kv
           cat > /etc/systemd/system/kv.service <<'UNIT'
           [Unit]

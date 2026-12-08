@@ -54,6 +54,36 @@ jobs:
         run: |
           aws sts get-caller-identity
 
+      - name: Install infrastructure lock dependencies
+        run: python -m pip install --upgrade boto3
+
+      - name: Acquire infrastructure lock
+        id: infra_lock
+        run: |
+          python ops/lock_cli.py acquire \
+            --bucket kv-code-211125386643 \
+            --owner "github-actions-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --timeout 900
+
+      - name: Read current scaling configuration
+        id: scaling
+        run: |
+          ENABLE_B=$(aws cloudformation describe-stacks \
+            --stack-name kv-app \
+            --query "Stacks[0].Parameters[?ParameterKey=='EnableShardB'].ParameterValue" \
+            --output text)
+
+          if [ -z "$ENABLE_B" ] || [ "$ENABLE_B" = "None" ]; then
+            ENABLE_B=true
+          fi
+
+          case "$ENABLE_B" in
+            true|false) ;;
+            *) exit 1 ;;
+          esac
+
+          echo "enable_b=$ENABLE_B" >> "$GITHUB_OUTPUT"
+
       - name: Package the application
         run: |
           mkdir -p build
@@ -64,7 +94,7 @@ jobs:
 
       - name: Upload the package to S3
         run: |
-          aws s3 cp app.zip s3://kv-code-211125386643/app.zip
+          aws s3 cp app.zip s3://kv-code-211125386643/releases/$GITHUB_SHA/app.zip
 
       - name: Generate intermediate infrastructure template
         run: |
@@ -111,7 +141,7 @@ jobs:
             --template-file infra/app-base.yaml \
             --stack-name kv-app \
             --no-fail-on-empty-changeset \
-            --parameter-overrides CodeVersion="$GITHUB_SHA"
+            --parameter-overrides CodeVersion="$GITHUB_SHA" EnableShardB="${{ steps.scaling.outputs.enable_b }}"
 
       - name: Wait for previous instances to terminate
         env:
@@ -130,9 +160,14 @@ jobs:
             --output text)
 
           echo "Existing instances: $COUNT"
-          echo "Required new instances: 7"
+          REQUIRED=4
+          if [ "${{ steps.scaling.outputs.enable_b }}" = "true" ]; then
+            REQUIRED=7
+          fi
 
-          if [ "$((COUNT + 7))" -gt 9 ]; then
+          echo "Required new instances: $REQUIRED"
+
+          if [ "$((COUNT + REQUIRED))" -gt 9 ]; then
             echo "Insufficient AWS Academy instance capacity"
             exit 1
           fi
@@ -143,7 +178,7 @@ jobs:
             --template-file infra/app.yaml \
             --stack-name kv-app \
             --no-fail-on-empty-changeset \
-            --parameter-overrides CodeVersion="$GITHUB_SHA"
+            --parameter-overrides CodeVersion="$GITHUB_SHA" EnableShardB="${{ steps.scaling.outputs.enable_b }}"
 
       - name: Read stack outputs
         id: out
@@ -193,6 +228,8 @@ jobs:
           targets = []
 
           for env, node, shard, role in nodes:
+              if shard == "b" and os.environ[env] in ("", "None"):
+                  continue
               ip = str(ipaddress.IPv4Address(os.environ[env]))
 
               targets.append({
@@ -279,9 +316,11 @@ jobs:
           register a a-follower1 follower "$SHARD_A_F1"
           register a a-follower2 follower "$SHARD_A_F2"
 
-          register b b-leader leader "$SHARD_B"
-          register b b-follower1 follower "$SHARD_B_F1"
-          register b b-follower2 follower "$SHARD_B_F2"
+          if [ "${{ steps.scaling.outputs.enable_b }}" = "true" ]; then
+            register b b-leader leader "$SHARD_B"
+            register b b-follower1 follower "$SHARD_B_F1"
+            register b b-follower2 follower "$SHARD_B_F2"
+          fi
 
       - name: Verify replica registration
         env:
@@ -296,7 +335,11 @@ jobs:
           with open("health.json") as f:
               data = json.load(f)
 
-          assert data["replicas"] == {"a": 3, "b": 3}, data
+          expected = {"a": 3}
+          if "${{ steps.scaling.outputs.enable_b }}" == "true":
+              expected["b"] = 3
+
+          assert data["replicas"] == expected, data
           assert data["quorum"] == {"N": 3, "W": 1, "R": 3}, data
 
           print(data)
@@ -331,3 +374,18 @@ jobs:
           done
 
           exit 1
+
+      - name: Release infrastructure lock
+        if: ${{ success() && steps.infra_lock.outputs.etag != '' }}
+        env:
+          LOCK_ETAG: ${{ steps.infra_lock.outputs.etag }}
+        run: |
+          python ops/lock_cli.py release \
+            --bucket kv-code-211125386643 \
+            --owner "github-actions-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --etag "$LOCK_ETAG"
+
+      - name: Report retained infrastructure lock
+        if: ${{ failure() && steps.infra_lock.outputs.etag != '' }}
+        run: |
+          echo "::error::Deployment failed. Infrastructure lock retained for manual recovery."
