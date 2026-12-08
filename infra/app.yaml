@@ -2,6 +2,10 @@ AWSTemplateFormatVersion: '2010-09-09'
 Description: KV store app - coordinator and two replicated shards
 
 Parameters:
+  EnableShardB:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
   InstanceProfileName:
     Type: String
     Default: LabInstanceProfile
@@ -15,6 +19,9 @@ Parameters:
     Type: String
     Default: dev
     Description: Application release identifier.
+
+Conditions:
+  CreateShardB: !Equals [!Ref EnableShardB, 'true']
 
 Resources:
   CoordinatorSG:
@@ -69,7 +76,7 @@ Resources:
     Type: AWS::EC2::Instance
     Properties:
       InstanceType: !Ref InstanceType
-      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      ImageId: ami-000d209a4fc9822c4
       IamInstanceProfile: !Ref InstanceProfileName
       SubnetId: !ImportValue kv-network-PublicSubnetA
       SecurityGroupIds: [!Ref CoordinatorSG]
@@ -100,7 +107,7 @@ Resources:
     Type: AWS::EC2::Instance
     Properties:
       InstanceType: !Ref InstanceType
-      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      ImageId: ami-000d209a4fc9822c4
       IamInstanceProfile: !Ref InstanceProfileName
       SubnetId: !ImportValue kv-network-PrivateSubnetA
       SecurityGroupIds: [!Ref ShardSG]
@@ -135,7 +142,7 @@ Resources:
     Type: AWS::EC2::Instance
     Properties:
       InstanceType: !Ref InstanceType
-      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      ImageId: ami-000d209a4fc9822c4
       IamInstanceProfile: !Ref InstanceProfileName
       SubnetId: !ImportValue kv-network-PrivateSubnetB
       SecurityGroupIds: [!Ref ShardSG]
@@ -170,7 +177,7 @@ Resources:
     Type: AWS::EC2::Instance
     Properties:
       InstanceType: !Ref InstanceType
-      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      ImageId: ami-000d209a4fc9822c4
       IamInstanceProfile: !Ref InstanceProfileName
       SubnetId: !ImportValue kv-network-PrivateSubnetA
       SecurityGroupIds: [!Ref ShardSG]
@@ -202,10 +209,11 @@ Resources:
       Tags: [{ Key: Name, Value: kv-shard-a-follower2 }]
 
   ShardB:
+    Condition: CreateShardB
     Type: AWS::EC2::Instance
     Properties:
       InstanceType: !Ref InstanceType
-      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      ImageId: ami-000d209a4fc9822c4
       IamInstanceProfile: !Ref InstanceProfileName
       SubnetId: !ImportValue kv-network-PrivateSubnetB
       SecurityGroupIds: [!Ref ShardSG]
@@ -237,10 +245,11 @@ Resources:
       Tags: [{ Key: Name, Value: kv-shard-b }]
 
   ShardBFollower1:
+    Condition: CreateShardB
     Type: AWS::EC2::Instance
     Properties:
       InstanceType: !Ref InstanceType
-      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      ImageId: ami-000d209a4fc9822c4
       IamInstanceProfile: !Ref InstanceProfileName
       SubnetId: !ImportValue kv-network-PrivateSubnetA
       SecurityGroupIds: [!Ref ShardSG]
@@ -272,10 +281,11 @@ Resources:
       Tags: [{ Key: Name, Value: kv-shard-b-follower1 }]
 
   ShardBFollower2:
+    Condition: CreateShardB
     Type: AWS::EC2::Instance
     Properties:
       InstanceType: !Ref InstanceType
-      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      ImageId: ami-000d209a4fc9822c4
       IamInstanceProfile: !Ref InstanceProfileName
       SubnetId: !ImportValue kv-network-PrivateSubnetB
       SecurityGroupIds: [!Ref ShardSG]
@@ -320,8 +330,12 @@ Outputs:
   ShardAFollower2PrivateIp:
     Value: !GetAtt ShardAFollower2.PrivateIp
   ShardBPrivateIp:
+    Condition: CreateShardB
     Value: !GetAtt ShardB.PrivateIp
   ShardBFollower1PrivateIp:
+    Condition: CreateShardB
     Value: !GetAtt ShardBFollower1.PrivateIp
   ShardBFollower2PrivateIp:
+    Condition: CreateShardB
     Value: !GetAtt ShardBFollower2.PrivateIp
+
