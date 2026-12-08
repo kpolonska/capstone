@@ -12,6 +12,7 @@ from urllib.parse import quote, unquote
 from .common import Base
 from .metrics import Metrics
 from .ring import Ring
+from .write_gate import WriteGate
 
 PORT = 8080
 SHARD_TIMEOUT = 3
@@ -21,13 +22,15 @@ W = 1
 R = 3
 
 
-def make_handler(ring, shards, tables, lock):
+def make_handler(ring, shards, tables, lock, write_gate=None):
     registry = Metrics()
+
+    if write_gate is None:
+        write_gate = WriteGate()
 
     class CoordinatorHandler(Base):
         metrics = registry
         node_type = "coordinator"
-
 
         def _forward(self, shard_url, pkey, method, body=None):
             req = urllib.request.Request(
@@ -43,7 +46,9 @@ def make_handler(ring, shards, tables, lock):
                 ) as response:
 
                     version = response.headers.get("X-Version")
-                    timestamp = response.headers.get("X-Record-Timestamp", "0")
+                    timestamp = response.headers.get(
+                        "X-Record-Timestamp", "0"
+                    )
 
                     return (
                         response.status,
@@ -55,7 +60,9 @@ def make_handler(ring, shards, tables, lock):
             except urllib.error.HTTPError as e:
                 with e:
                     version = e.headers.get("X-Version")
-                    timestamp = e.headers.get("X-Record-Timestamp", "0")
+                    timestamp = e.headers.get(
+                        "X-Record-Timestamp", "0"
+                    )
 
                     try:
                         return (
@@ -128,40 +135,172 @@ def make_handler(ring, shards, tables, lock):
                 key=lambda response: (response[3], response[2]),
             )
 
+        def _write_unavailable(self, head=False):
+            return self.reply_json(
+                503,
+                {
+                    "error": (
+                        "Writes temporarily unavailable: "
+                        "migration queue full or waiting timeout"
+                    )
+                },
+                head,
+                headers={"Retry-After": "1"},
+            )
+
+        def _create_table(self, table, head=False):
+            if not write_gate.begin_write():
+                return self._write_unavailable(head)
+
+            try:
+                with lock:
+                    tables.add(table)
+            finally:
+                write_gate.end_write()
+
+            return self.reply_json(
+                200, {"table": table}, head
+            )
+
+        def _item_request(self, table, key, body, head=False):
+            method = self.command
+
+            if method not in ("PUT", "DELETE", "GET", "HEAD"):
+                return self.reply_json(
+                    405, {"error": "method not allowed"}, head
+                )
+
+            is_write = method in ("PUT", "DELETE")
+
+            if is_write and not write_gate.begin_write():
+                return self._write_unavailable(head)
+
+            try:
+                pkey = f"{table}/{key}"
+
+                # Resolve ownership only after write admission.
+                with lock:
+                    exists = table in tables
+
+                    if exists:
+                        try:
+                            shard_id = ring.lookup(pkey.encode())
+
+                            replicas = [
+                                dict(replica)
+                                for replica in shards[shard_id].values()
+                            ]
+
+                        except LookupError:
+                            shard_id = None
+                            replicas = []
+
+                if not exists:
+                    return self.reply_json(
+                        404, {"error": "no such table"}, head
+                    )
+
+                if shard_id is None:
+                    return self.reply_json(
+                        503,
+                        {"error": "no shards registered"},
+                        head,
+                    )
+
+                if is_write:
+                    status, data, version, timestamp = self._write(
+                        replicas,
+                        pkey,
+                        method,
+                        body,
+                    )
+
+                else:
+                    status, data, version, timestamp = self._quorum_read(
+                        replicas,
+                        pkey,
+                        method,
+                    )
+
+            finally:
+                if is_write:
+                    write_gate.end_write()
+
+            if status == 503:
+                return self.reply_json(
+                    503,
+                    {
+                        "error": (
+                            f"Shard {shard_id}: "
+                            "required replicas unavailable"
+                        )
+                    },
+                    head,
+                )
+
+            headers = (
+                {
+                    "X-Version": version,
+                    "X-Record-Timestamp": timestamp,
+                }
+                if version is not None
+                else None
+            )
+
+            if method == "GET" and status == 200:
+                return self.reply(
+                    200,
+                    data,
+                    head=head,
+                    headers=headers,
+                )
+
+            if method in ("HEAD", "DELETE", "PUT"):
+                return self.reply(
+                    status,
+                    b"",
+                    head=head,
+                    headers=headers,
+                )
+
+            return self.reply_json(
+                status,
+                {"error": "no such item"},
+                head,
+                headers=headers,
+            )
+
         def _route(self, head=False):
             path = self.path.split("?", 1)[0]
             parts = path.split("/", 4)
 
             if self.command == "GET" and path == "/health":
                 with lock:
-                    return self.reply_json(
-                        200,
-                        {
-                            "shards": ring.shards(),
-                            "tables": len(tables),
-                            "replicas": {
-                                shard_id: len(replicas)
-                                for shard_id, replicas in shards.items()
-                            },
-                            "quorum": {
-                                "N": N,
-                                "W": W,
-                                "R": R,
-                            },
+                    health = {
+                        "shards": ring.shards(),
+                        "tables": len(tables),
+                        "replicas": {
+                            shard_id: len(replicas)
+                            for shard_id, replicas in shards.items()
                         },
-                        head,
-                    )
+                        "quorum": {
+                            "N": N,
+                            "W": W,
+                            "R": R,
+                        },
+                    }
+
+                health["write_gate"] = write_gate.status()
+
+                return self.reply_json(
+                    200, health, head
+                )
 
             if len(parts) == 3 and parts[1] == "tables":
                 table = unquote(parts[2])
 
                 if self.command == "PUT":
-                    with lock:
-                        tables.add(table)
-
-                    return self.reply_json(
-                        200, {"table": table}, head
-                    )
+                    return self._create_table(table, head)
 
             if (
                 len(parts) == 5
@@ -177,92 +316,11 @@ def make_handler(ring, shards, tables, lock):
                     else None
                 )
 
-                with lock:
-                    exists = table in tables
-
-                if not exists:
-                    return self.reply_json(
-                        404, {"error": "no such table"}, head
-                    )
-
-                pkey = f"{table}/{key}"
-
-                try:
-                    with lock:
-                        shard_id = ring.lookup(pkey.encode())
-                        replicas = list(shards[shard_id].values())
-
-                except LookupError:
-                    return self.reply_json(
-                        503,
-                        {"error": "no shards registered"},
-                        head,
-                    )
-
-                method = self.command
-
-                if method in ("PUT", "DELETE"):
-                    status, data, version, timestamp = self._write(
-                        replicas,
-                        pkey,
-                        method,
-                        body,
-                    )
-
-                elif method in ("GET", "HEAD"):
-                    status, data, version, timestamp = self._quorum_read(
-                        replicas,
-                        pkey,
-                        method,
-                    )
-
-                else:
-                    return self.reply_json(
-                        405, {"error": "method not allowed"}, head
-                    )
-
-                if status == 503:
-                    return self.reply_json(
-                        503,
-                        {
-                            "error": (
-                                f"Shard {shard_id}: "
-                                "required replicas unavailable"
-                            )
-                        },
-                        head,
-                    )
-
-                headers = (
-                    {
-                        "X-Version": version,
-                        "X-Record-Timestamp": timestamp,
-                    }
-                    if version is not None
-                    else None
-                )
-
-                if method == "GET" and status == 200:
-                    return self.reply(
-                        200,
-                        data,
-                        head=head,
-                        headers=headers,
-                    )
-
-                if method in ("HEAD", "DELETE", "PUT"):
-                    return self.reply(
-                        status,
-                        b"",
-                        head=head,
-                        headers=headers,
-                    )
-
-                return self.reply_json(
-                    status,
-                    {"error": "no such item"},
+                return self._item_request(
+                    table,
+                    key,
+                    body,
                     head,
-                    headers=headers,
                 )
 
             return self.reply_json(
@@ -300,6 +358,10 @@ def make_handler(ring, shards, tables, lock):
                 replica_id = str(info["replica_id"])
                 role = str(info["role"])
                 url = str(info["url"]).rstrip("/")
+                activate = info.get("activate", True)
+
+                if not isinstance(activate, bool):
+                    raise ValueError("activate must be a boolean")
 
                 if role not in ("leader", "follower"):
                     raise ValueError("Invalid replica role")
@@ -348,7 +410,8 @@ def make_handler(ring, shards, tables, lock):
                     "role": role,
                 }
 
-                ring.add(shard_id)
+                if activate:
+                    ring.add(shard_id)
 
             return self.reply_json(
                 201,
@@ -360,6 +423,8 @@ def make_handler(ring, shards, tables, lock):
                 },
             )
 
+    CoordinatorHandler.write_gate = write_gate
+
     return CoordinatorHandler
 
 
@@ -368,8 +433,15 @@ def serve(port=PORT):
     shards = {}
     tables = set()
     lock = threading.Lock()
+    write_gate = WriteGate()
 
-    handler = make_handler(ring, shards, tables, lock)
+    handler = make_handler(
+        ring,
+        shards,
+        tables,
+        lock,
+        write_gate=write_gate,
+    )
 
     server = ThreadingHTTPServer(
         ("0.0.0.0", port),

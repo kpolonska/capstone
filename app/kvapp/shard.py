@@ -8,7 +8,7 @@ import threading
 import time
 
 from http.server import ThreadingHTTPServer
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit, parse_qs
 
 from .common import Base
 from .metrics import Metrics
@@ -173,6 +173,182 @@ class ShardState:
                 self.update_metrics()
                 raise
 
+    def snapshot(self):
+        """Return a consistent snapshot of records and tombstones."""
+        with self.lock:
+            if self.write_failed:
+                raise RuntimeError("Replica requires recovery")
+
+            records = []
+
+            for key, version in self.versions.items():
+                record = {
+                    "key": key,
+                    "version": version,
+                    "timestamp": self.timestamps.get(key, 0),
+                    "op": "PUT" if key in self.items else "DELETE",
+                }
+
+                if key in self.items:
+                    record["value"] = self.items[key]
+
+                records.append(record)
+
+            return {
+                "last_applied": self.last_applied,
+                "records": records,
+            }
+
+    def migration_events(self, after):
+        """Return committed events generated after a snapshot."""
+        if not self.is_leader:
+            raise PermissionError(
+                "Only the leader provides migration events"
+            )
+
+        if type(after) is not int or after < 0:
+            raise ValueError("Invalid starting sequence")
+
+        with self.lock:
+            if self.write_failed:
+                raise RuntimeError("Leader requires recovery")
+
+            final_sequence = self.last_applied
+
+            if after > final_sequence:
+                raise ValueError(
+                    "Starting sequence exceeds committed sequence"
+                )
+
+        if after == final_sequence:
+            return {
+                "after": after,
+                "last_applied": final_sequence,
+                "events": [],
+            }
+
+        if self.event_log is None:
+            raise RuntimeError("Event log is unavailable")
+
+        events = []
+        expected = after + 1
+
+        for event in self.event_log.read_after(after):
+            if event["version"] != expected:
+                raise RuntimeError(
+                    f"Expected event {expected}, "
+                    f"got {event['version']}"
+                )
+
+            events.append(dict(event))
+            expected += 1
+
+            if expected > final_sequence:
+                break
+
+        if expected != final_sequence + 1:
+            raise RuntimeError(
+                "Incomplete migration event sequence"
+            )
+
+        with self.lock:
+            if self.write_failed:
+                raise RuntimeError("Leader requires recovery")
+
+            if self.last_applied != final_sequence:
+                raise RuntimeError(
+                    "Source changed during final synchronization"
+                )
+
+        return {
+            "after": after,
+            "last_applied": final_sequence,
+            "events": events,
+        }
+
+    def import_record(self, record):
+        """Persist a migrated record using a destination-local sequence."""
+        if not self.is_leader:
+            raise PermissionError("Only the leader accepts imports")
+
+        key = record["key"]
+        op = record["op"]
+        timestamp = record["timestamp"]
+        value = record.get("value")
+
+        if not isinstance(key, str) or not key:
+            raise ValueError("Invalid record key")
+
+        if op not in ("PUT", "DELETE"):
+            raise ValueError("Unknown operation")
+
+        if type(timestamp) is not int or timestamp < 0:
+            raise ValueError("Invalid record timestamp")
+
+        if op == "PUT" and not isinstance(value, bytes):
+            raise ValueError("PUT requires bytes")
+
+        if op == "DELETE" and value is not None:
+            raise ValueError("DELETE must not contain a value")
+
+        with self.lock:
+            if self.write_failed:
+                raise RuntimeError("Leader requires recovery")
+
+            if key in self.versions:
+                current_timestamp = self.timestamps[key]
+
+                if timestamp < current_timestamp:
+                    raise ValueError(
+                        "Destination has a newer record"
+                    )
+
+                if timestamp == current_timestamp:
+                    same = (
+                        key in self.items and self.items[key] == value
+                        if op == "PUT"
+                        else key not in self.items
+                    )
+
+                    if not same:
+                        raise ValueError(
+                            "Conflicting records with equal timestamps"
+                        )
+
+                    return self.versions[key]
+
+            version = self.last_applied + 1
+
+            event = {
+                "version": version,
+                "timestamp": timestamp,
+                "op": op,
+                "key": key,
+            }
+
+            if op == "PUT":
+                event["value"] = value
+
+            try:
+                if self.event_log is not None:
+                    self.event_log.append(
+                        version,
+                        op,
+                        key,
+                        value,
+                        timestamp=timestamp,
+                    )
+
+                self.persist_event(event)
+                self.apply_event(event)
+
+            except Exception:
+                self.write_failed = True
+                self.update_metrics()
+                raise
+
+            return version
+
     def write(self, op, key, value=None):
         if not self.is_leader:
             raise PermissionError("Only the leader accepts writes")
@@ -272,6 +448,7 @@ def make_handler(state):
                             self.command, key, body
                         )
                         timestamp = state.timestamps.get(key, 0)
+
                 except Exception:
                     logging.exception("Shard write failed")
 
@@ -329,7 +506,112 @@ def make_handler(state):
             )
 
         def do_GET(self):
+            if self.path == "/migration/snapshot":
+                try:
+                    snapshot = state.snapshot()
+
+                except RuntimeError:
+                    return self.reply_json(
+                        503,
+                        {"error": "Replica requires recovery"},
+                    )
+
+                for record in snapshot["records"]:
+                    if "value" in record:
+                        record["value"] = base64.b64encode(
+                            record["value"]
+                        ).decode("ascii")
+
+                return self.reply_json(200, snapshot)
+
+            parsed = urlsplit(self.path)
+
+            if parsed.path == "/migration/events":
+                if not state.is_leader:
+                    return self.reply_json(
+                        403,
+                        {"error": "Only the leader provides events"},
+                    )
+
+                try:
+                    params = parse_qs(parsed.query)
+                    values = params.get("after", [])
+
+                    if len(values) != 1:
+                        raise ValueError(
+                            "Expected one after parameter"
+                        )
+
+                    after = int(values[0])
+                    result = state.migration_events(after)
+
+                    for event in result["events"]:
+                        if "value" in event:
+                            event["value"] = base64.b64encode(
+                                event["value"]
+                            ).decode("ascii")
+
+                    return self.reply_json(200, result)
+
+                except ValueError as exc:
+                    return self.reply_json(
+                        400, {"error": str(exc)}
+                    )
+
+                except Exception:
+                    logging.exception(
+                        "Migration event retrieval failed"
+                    )
+
+                    return self.reply_json(
+                        503,
+                        {"error": "Migration events unavailable"},
+                    )
+
             self._route()
+
+        def do_POST(self):
+            if self.path != "/migration/import":
+                return self.reply_json(
+                    404, {"error": "not found"}
+                )
+
+            if not state.is_leader:
+                return self.reply_json(
+                    403,
+                    {"error": "Only the leader accepts imports"},
+                )
+
+            try:
+                record = json.loads(self.read_body())
+
+                if not isinstance(record, dict):
+                    raise ValueError("Expected a record object")
+
+                if "value" in record:
+                    record["value"] = base64.b64decode(
+                        record["value"],
+                        validate=True,
+                    )
+
+                version = state.import_record(record)
+
+            except (ValueError, KeyError, TypeError) as exc:
+                return self.reply_json(
+                    400, {"error": str(exc)}
+                )
+
+            except Exception:
+                logging.exception("Migration import failed")
+
+                return self.reply_json(
+                    503,
+                    {"error": "Migration import failed"},
+                )
+
+            return self.reply_json(
+                200, {"version": version}
+            )
 
         def do_HEAD(self):
             self._route(head=True)
@@ -352,7 +634,9 @@ def replication_loop(state, interval=0.5):
                 state.synchronize()
 
         except Exception:
-            logging.exception("Replica synchronization or recovery failed")
+            logging.exception(
+                "Replica synchronization or recovery failed"
+            )
 
         time.sleep(interval)
 
