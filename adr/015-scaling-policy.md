@@ -7,21 +7,23 @@ Preserve three replicas per shard (N=3, W=1, R=3).
 
 ## Scaling policy
 
-| Parameter | Value |
-|---|---|
-| Scale-up READ p99 | > 1000 ms |
-| Scale-up WRITE p99 | > 500 ms |
-| Scale-up duration | 30 seconds |
-| Scale-down READ p99 | < 500 ms |
-| Scale-down WRITE p99 | < 250 ms |
-| Scale-down duration | 5 minutes |
-| Cooldown after migration | 5 minutes |
-| Evaluation interval | 5 seconds |
-| Latency calculation window | 60 seconds |
+| Parameter | Value | Rationale |
+|---|---|---|
+| Scale-up READ p99 | > 1000 ms | Existing M4 latency objective. |
+| Scale-up WRITE p99 | > 500 ms | Existing M4 latency objective. |
+| Scale-up duration | 30 seconds | Six evaluation intervals without unnecessarily delaying provisioning. |
+| Scale-down READ p99 | < 500 ms | 50% of the scale-up threshold to provide a safety margin. |
+| Scale-down WRITE p99 | < 250 ms | 50% of the scale-up threshold to provide a safety margin. |
+| Scale-down duration | 5 minutes | Avoid migration during temporary decreases in demand. |
+| Cooldown after migration | 5 minutes | Allow replication and performance to stabilize. |
+| Evaluation interval | 5 seconds | Matches the existing Prometheus collection interval. |
+| Latency calculation window | 60 seconds | Balance responsiveness and statistical stability. |
 
-Scale up when either latency threshold is exceeded.
-Scale down when both conditions hold and single-shard
-capacity is sufficient.
+Scale up when either threshold is exceeded for the
+specified duration.
+
+Scale down when both conditions hold for the specified
+duration and single-shard capacity is sufficient.
 
 Prevent overlapping scaling operations.
 
@@ -35,9 +37,8 @@ Prevent overlapping scaling operations.
 ## Consequences
 
 - Deployment scales between five and eight EC2 instances.
-- Scaling preserves existing replication guarantees.
-- Different scale-up and scale-down thresholds prevent
-  frequent scaling.
+- Existing replication guarantees are preserved.
+- Different scaling thresholds reduce repeated scaling.
 - Thresholds and single-shard capacity require validation.
 
 ## Verification
