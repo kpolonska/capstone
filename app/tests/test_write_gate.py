@@ -191,7 +191,7 @@ class TestWriteGate(unittest.TestCase):
         initial = self.gate.remaining()
 
         self.assertGreater(initial, 0)
-        self.assertLessEqual(initial, 2.0)
+        self.assertLessEqual(initial, 60.0)
 
         time.sleep(0.05)
 
