@@ -65,6 +65,56 @@ jobs:
             --owner "github-actions-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --timeout 900
 
+      - name: Deploy network infrastructure
+        run: |
+          aws cloudformation deploy \
+            --stack-name kv-network \
+            --template-file infra/network.yaml \
+            --no-fail-on-empty-changeset
+
+      - name: Deploy monitoring infrastructure
+        run: |
+          aws cloudformation deploy \
+            --stack-name kv-monitoring \
+            --template-file infra/monitoring.yaml \
+            --parameter-overrides InstanceProfileName=LabInstanceProfile \
+            --no-fail-on-empty-changeset
+
+      - name: Wait for monitoring readiness
+        run: |
+          MONITOR=$(aws cloudformation describe-stacks \
+            --stack-name kv-monitoring \
+            --query "Stacks[0].Outputs[?OutputKey=='MonitoringInstanceId'].OutputValue" \
+            --output text)
+
+          for i in $(seq 1 120); do
+            STATUS=$(aws ssm describe-instance-information \
+              --filters "Key=InstanceIds,Values=$MONITOR" \
+              --query "InstanceInformationList[0].PingStatus" \
+              --output text)
+
+            if [ "$STATUS" = "Online" ]; then
+              break
+            fi
+
+            sleep 10
+          done
+
+          test "$STATUS" = "Online"
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$MONITOR" \
+            --document-name AWS-RunShellScript \
+            --parameters '{"commands":["set -eu","cloud-init status --wait","systemctl is-active prometheus grafana-server"]}' \
+            --query "Command.CommandId" \
+            --output text)
+
+          bash ops/wait_ssm.sh "$COMMAND_ID" "$MONITOR" 1800
+
+      - name: Provision Grafana dashboards and alerts
+        shell: pwsh
+        run: ./monitoring/provision.ps1
+
       - name: Read current scaling configuration
         id: scaling
         run: |
@@ -389,6 +439,9 @@ jobs:
               expected["b"] = 3
 
           assert data["replicas"] == expected, data
+          assert data["shards"] == sorted(expected), data
+          assert not data["metadata_recovery_required"], data
+          assert not data["migration"]["recovery_required"], data
           assert data["quorum"] == {"N": 3, "W": 1, "R": 3}, data
 
           print(data)
@@ -425,11 +478,24 @@ jobs:
           exit 1
 
       - name: Install autoscaler on monitoring instance
+        env:
+          SINGLE_SHARD_CAPACITY: ${{ vars.SINGLE_SHARD_CAPACITY }}
         run: |
           python <<'PY'
           import base64
           import json
+          import os
+          import math
+          import shlex
           from pathlib import Path
+
+          capacity = os.environ.get(
+              "SINGLE_SHARD_CAPACITY", ""
+          ).strip()
+
+          if capacity:
+              value = float(capacity)
+              assert math.isfinite(value) and value > 0
 
           files = [
               "infra_lock.py",
@@ -456,7 +522,9 @@ jobs:
               )
 
           commands.append(
-              "bash /opt/kv-ops/install_autoscaler.sh"
+              "SINGLE_SHARD_CAPACITY="
+              + shlex.quote(capacity)
+              + " bash /opt/kv-ops/install_autoscaler.sh"
           )
 
           Path("autoscaler-command.json").write_text(

@@ -4,7 +4,7 @@ import threading
 import time
 
 
-MAX_FREEZE_SECONDS = 2.0
+MAX_FREEZE_SECONDS = 60.0
 MAX_WAITING_WRITES = 100
 
 
@@ -21,7 +21,7 @@ class WriteGate:
         self.waiting_writes = 0
         self.freeze_started = None
 
-    def begin_write(self, timeout=MAX_FREEZE_SECONDS):
+    def begin_write(self, timeout=2.0):
         """Wait for permission to start a write."""
         deadline = time.monotonic() + timeout
 

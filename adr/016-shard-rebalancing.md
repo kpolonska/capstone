@@ -66,7 +66,8 @@ Terminate the removed shard only after successful migration.
 
 |---|---|---|
 
-| Maximum write freeze | 2 seconds | Bound the migration-related write interruption. |
+| Maximum write freeze | 60 seconds | Allow final synchronization and verification under real AWS network and storage latency. |
+| Client write waiting timeout | 2 seconds | Bound individual client waiting time during migration. |
 
 | Read availability | Continuous | Keep the original ring active until cutover. |
 
@@ -84,7 +85,9 @@ Terminate the removed shard only after successful migration.
 
 \- Abort cutover if the freeze limit is exceeded.
 
-\- Resume queued writes using the original ring.
+\- Resume writes using the original ring only when
+  write barriers and metadata are confirmed safe.
+- Otherwise block writes until recovery is completed.
 
 \- Keep the original ring authoritative until successful cutover.
 
@@ -184,3 +187,19 @@ Terminate the removed shard only after successful migration.
 
 &#x20; is necessary.
 
+
+
+## Revision after AWS verification
+
+The original two-second freeze deadline caused a real
+scale-down migration to abort after copying 4,889 records.
+
+The deadline was increased to 60 seconds. A subsequent
+scale-down completed with a measured freeze of 0.473 seconds.
+
+The retry benefited from previously copied records, so
+this result does not establish a general migration latency
+guarantee.
+
+The 60-second deadline is a safety budget, not a target
+for normal write interruption.

@@ -236,6 +236,9 @@ class MigrationController:
             for shard_id in sorted(current - candidate):
                 self.ring.remove(shard_id)
 
+                if self.cluster_state is not None:
+                    self.shards.pop(shard_id, None)
+
         finally:
             self.lock.release()
 

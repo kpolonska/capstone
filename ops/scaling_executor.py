@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import time
+import urllib.error
 import urllib.request
 import uuid
 
@@ -109,11 +110,22 @@ class ScalingExecutor:
             method="POST" if body is not None else "GET",
         )
 
-        with urllib.request.urlopen(
-            request,
-            timeout=timeout,
-        ) as response:
-            return json.load(response)
+        try:
+            with urllib.request.urlopen(
+                request,
+                timeout=timeout,
+            ) as response:
+                return json.load(response)
+
+        except urllib.error.HTTPError as exc:
+            with exc:
+                details = exc.read().decode(
+                    "utf-8", errors="replace"
+                )
+
+            raise RuntimeError(
+                f"{path}: HTTP {exc.code}: {details}"
+            ) from exc
 
     def health(self):
         self.coordinator = self._instance_ip(

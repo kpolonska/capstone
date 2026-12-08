@@ -12,13 +12,12 @@ python3 -m venv /opt/kv-ops/venv
 
 /opt/kv-ops/venv/bin/python -m pip install --upgrade boto3
 
-if [ ! -f /etc/kv-ops/autoscaler.env ]; then
-    cat > /etc/kv-ops/autoscaler.env <<'ENV'
+cat > /etc/kv-ops/autoscaler.env <<ENV
 CODE_BUCKET=kv-code-211125386643
 AWS_DEFAULT_REGION=us-east-1
-AUTOSCALING_ENABLED=false
+AUTOSCALING_ENABLED=true
+SINGLE_SHARD_CAPACITY=${SINGLE_SHARD_CAPACITY:-}
 ENV
-fi
 
 chmod 600 /etc/kv-ops/autoscaler.env
 
