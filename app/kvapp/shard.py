@@ -1,3 +1,4 @@
+
 """Shard server: stores items in memory with S3-backed replication."""
 
 import base64
@@ -13,13 +14,15 @@ from urllib.parse import unquote, urlsplit, parse_qs
 from .common import Base
 from .metrics import Metrics
 from .event_log import S3EventLog
+from .metadata import MetadataStore
+from .write_fence import WriteFence, WriteFenceError
 
 PORT = 8081
 
 
 class ShardState:
     def __init__(self, event_log=None, is_leader=True,
-                 local_path=None):
+                 local_path=None, fence_store=None):
         self.items = {}
         self.versions = {}
         self.timestamps = {}
@@ -31,6 +34,8 @@ class ShardState:
         self.is_leader = is_leader
         self.local_path = local_path
         self.write_failed = False
+        self.write_fence = WriteFence(store=fence_store)
+
         self.metrics = Metrics()
         self.update_metrics()
 
@@ -40,6 +45,41 @@ class ShardState:
             last_applied=self.last_applied,
             ready=not self.write_failed,
         )
+
+    def fence_status(self):
+        with self.lock:
+            return self.write_fence.status()
+
+    def establish_barrier(self, migration_id, expected_epoch):
+        if not self.is_leader:
+            raise PermissionError(
+                "Only the leader accepts barriers"
+            )
+
+        with self.lock:
+            if self.write_failed:
+                raise RuntimeError("Leader requires recovery")
+
+            self.write_fence.establish(
+                migration_id,
+                expected_epoch,
+            )
+
+            return self.write_fence.status()
+
+    def release_barrier(self, migration_id, epoch):
+        if not self.is_leader:
+            raise PermissionError(
+                "Only the leader releases barriers"
+            )
+
+        with self.lock:
+            self.write_fence.release(
+                migration_id,
+                epoch,
+            )
+
+            return self.write_fence.status()
 
     def apply_event(self, event):
         version = event["version"]
@@ -349,13 +389,17 @@ class ShardState:
 
             return version
 
-    def write(self, op, key, value=None):
+    def write(self, op, key, value=None, epoch=1):
         if not self.is_leader:
             raise PermissionError("Only the leader accepts writes")
 
         with self.lock:
             if self.write_failed:
                 raise RuntimeError("Leader requires recovery")
+
+            # Validate permissions under the same lock
+            # used to persist and apply the write.
+            self.write_fence.validate(epoch)
 
             if op not in ("PUT", "DELETE"):
                 raise ValueError("Unknown operation")
@@ -413,10 +457,14 @@ def make_handler(state):
                     return self.reply_json(
                         503 if state.write_failed else 200,
                         {
+                            "build_version": os.environ.get(
+                                "BUILD_VERSION", "development"
+                            ),
                             "items": len(state.items),
                             "last_applied": state.last_applied,
                             "is_leader": state.is_leader,
                             "write_failed": state.write_failed,
+                            "write_fence": state.write_fence.status(),
                         },
                         head,
                     )
@@ -442,12 +490,39 @@ def make_handler(state):
                         head,
                     )
 
+                # Temporary compatibility with the existing
+                # coordinator. Missing epochs mean epoch 1,
+                # never the shard's current epoch.
+                try:
+                    epoch = int(
+                        self.headers.get("X-Write-Epoch", "1")
+                    )
+                except (ValueError, TypeError):
+                    return self.reply_json(
+                        400,
+                        {"error": "Invalid write epoch"},
+                        head,
+                    )
+
                 try:
                     with state.lock:
                         version = state.write(
-                            self.command, key, body
+                            self.command,
+                            key,
+                            body,
+                            epoch=epoch,
                         )
                         timestamp = state.timestamps.get(key, 0)
+
+                except WriteFenceError as exc:
+                    return self.reply_json(
+                        409,
+                        {
+                            "error": str(exc),
+                            "code": "WRITE_FENCED",
+                        },
+                        head,
+                    )
 
                 except Exception:
                     logging.exception("Shard write failed")
@@ -506,6 +581,12 @@ def make_handler(state):
             )
 
         def do_GET(self):
+            if self.path == "/migration/fence":
+                return self.reply_json(
+                    200,
+                    state.fence_status(),
+                )
+
             if self.path == "/migration/snapshot":
                 try:
                     snapshot = state.snapshot()
@@ -570,7 +651,61 @@ def make_handler(state):
 
             self._route()
 
+        def _handle_barrier(self):
+            if not state.is_leader:
+                return self.reply_json(
+                    403,
+                    {"error": "Only the leader manages barriers"},
+                )
+
+            try:
+                payload = json.loads(self.read_body())
+
+                if not isinstance(payload, dict):
+                    raise ValueError("Expected an object")
+
+                migration_id = payload["migration_id"]
+
+                if self.path == "/migration/fence/establish":
+                    result = state.establish_barrier(
+                        migration_id,
+                        payload["expected_epoch"],
+                    )
+                else:
+                    result = state.release_barrier(
+                        migration_id,
+                        payload["epoch"],
+                    )
+
+                return self.reply_json(200, result)
+
+            except WriteFenceError as exc:
+                return self.reply_json(
+                    409,
+                    {"error": str(exc)},
+                )
+
+            except (ValueError, KeyError, TypeError) as exc:
+                return self.reply_json(
+                    400,
+                    {"error": str(exc)},
+                )
+
+            except Exception:
+                logging.exception("Barrier operation failed")
+
+                return self.reply_json(
+                    503,
+                    {"error": "Barrier operation failed"},
+                )
+
         def do_POST(self):
+            if self.path in (
+                "/migration/fence/establish",
+                "/migration/fence/release",
+            ):
+                return self._handle_barrier()
+
             if self.path != "/migration/import":
                 return self.reply_json(
                     404, {"error": "not found"}
@@ -658,16 +793,29 @@ def serve(port=PORT):
         exist_ok=True,
     )
 
+    client = boto3.client("s3")
+
     event_log = S3EventLog(
-        client=boto3.client("s3"),
+        client=client,
         bucket=bucket,
         shard_id=shard_id,
+    )
+
+    fence_store = (
+        MetadataStore(
+            client=client,
+            bucket=bucket,
+            name=f"fence-{shard_id}",
+        )
+        if replica_role == "leader"
+        else None
     )
 
     state = ShardState(
         event_log=event_log,
         is_leader=(replica_role == "leader"),
         local_path=local_path,
+        fence_store=fence_store,
     )
 
     state.restore()

@@ -296,31 +296,84 @@ jobs:
 
       - name: Register all replicas
         env:
-          COORD: ${{ steps.out.outputs.coord }}
+          COORD_PRIVATE: ${{ steps.out.outputs.coord_private }}
           SHARD_A: ${{ steps.out.outputs.shard_a }}
           SHARD_A_F1: ${{ steps.out.outputs.shard_a_f1 }}
           SHARD_A_F2: ${{ steps.out.outputs.shard_a_f2 }}
           SHARD_B: ${{ steps.out.outputs.shard_b }}
           SHARD_B_F1: ${{ steps.out.outputs.shard_b_f1 }}
           SHARD_B_F2: ${{ steps.out.outputs.shard_b_f2 }}
+          ENABLE_B: ${{ steps.scaling.outputs.enable_b }}
         run: |
-          C="http://$COORD:8080/shards"
+          python <<'PY'
+          import os
+          import json
+          import shlex
+          import ipaddress
 
-          register() {
-            curl -fsS --max-time 10 -X POST "$C" \
-              -H "Content-Type: application/json" \
-              -d "{\"id\":\"$1\",\"replica_id\":\"$2\",\"role\":\"$3\",\"url\":\"http://$4:8081\"}"
-          }
+          coordinator = str(ipaddress.IPv4Address(
+              os.environ["COORD_PRIVATE"]
+          ))
 
-          register a a-leader leader "$SHARD_A"
-          register a a-follower1 follower "$SHARD_A_F1"
-          register a a-follower2 follower "$SHARD_A_F2"
+          nodes = [
+              ("a", "a-leader", "leader", "SHARD_A"),
+              ("a", "a-follower1", "follower", "SHARD_A_F1"),
+              ("a", "a-follower2", "follower", "SHARD_A_F2"),
+          ]
 
-          if [ "${{ steps.scaling.outputs.enable_b }}" = "true" ]; then
-            register b b-leader leader "$SHARD_B"
-            register b b-follower1 follower "$SHARD_B_F1"
-            register b b-follower2 follower "$SHARD_B_F2"
-          fi
+          if os.environ["ENABLE_B"] == "true":
+              nodes.extend([
+                  ("b", "b-leader", "leader", "SHARD_B"),
+                  ("b", "b-follower1", "follower", "SHARD_B_F1"),
+                  ("b", "b-follower2", "follower", "SHARD_B_F2"),
+              ])
+
+          commands = ["set -eu"]
+
+          for shard, replica, role, variable in nodes:
+              ip = str(ipaddress.IPv4Address(
+                  os.environ[variable]
+              ))
+
+              payload = json.dumps({
+                  "id": shard,
+                  "replica_id": replica,
+                  "role": role,
+                  "url": f"http://{ip}:8081",
+                  "activate": True,
+              })
+
+              commands.append(
+                  "curl -fsS --retry 20 --retry-all-errors --retry-delay 5 --retry-max-time 180 --max-time 10 -X POST "
+                  f"http://{coordinator}:8082/shards "
+                  "-H 'Content-Type: application/json' "
+                  f"-d {shlex.quote(payload)}"
+              )
+
+          with open("registration-command.json", "w") as f:
+              json.dump({"commands": commands}, f)
+          PY
+
+          MONITOR=$(aws cloudformation describe-stacks \
+            --stack-name kv-monitoring \
+            --query "Stacks[0].Outputs[?OutputKey=='MonitoringInstanceId'].OutputValue" \
+            --output text)
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$MONITOR" \
+            --document-name AWS-RunShellScript \
+            --parameters file://registration-command.json \
+            --query "Command.CommandId" \
+            --output text)
+
+          aws ssm wait command-executed \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$MONITOR"
+
+          aws ssm get-command-invocation \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$MONITOR" \
+            --query "{Status:Status,Output:StandardOutputContent,Errors:StandardErrorContent}"
 
       - name: Verify replica registration
         env:
@@ -374,6 +427,67 @@ jobs:
           done
 
           exit 1
+
+      - name: Install autoscaler on monitoring instance
+        run: |
+          python <<'PY'
+          import base64
+          import json
+          from pathlib import Path
+
+          files = [
+              "infra_lock.py",
+              "prometheus_client.py",
+              "scaling_policy.py",
+              "scaling_executor.py",
+              "autoscaler.py",
+              "install_autoscaler.sh",
+          ]
+
+          commands = [
+              "set -eu",
+              "systemctl stop kv-autoscaler.service 2>/dev/null || true",
+              "mkdir -p /opt/kv-ops",
+          ]
+
+          for name in files:
+              content = Path("ops", name).read_bytes()
+              content = content.replace(b"\r\n", b"\n")
+              encoded = base64.b64encode(content).decode()
+
+              commands.append(
+                  f"echo '{encoded}' | base64 -d > /opt/kv-ops/{name}"
+              )
+
+          commands.append(
+              "bash /opt/kv-ops/install_autoscaler.sh"
+          )
+
+          Path("autoscaler-command.json").write_text(
+              json.dumps({"commands": commands})
+          )
+          PY
+
+          MONITOR=$(aws cloudformation describe-stacks \
+            --stack-name kv-monitoring \
+            --query "Stacks[0].Outputs[?OutputKey=='MonitoringInstanceId'].OutputValue" \
+            --output text)
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$MONITOR" \
+            --document-name AWS-RunShellScript \
+            --parameters file://autoscaler-command.json \
+            --query "Command.CommandId" \
+            --output text)
+
+          aws ssm wait command-executed \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$MONITOR"
+
+          aws ssm get-command-invocation \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$MONITOR" \
+            --query "{Status:Status,Output:StandardOutputContent,Errors:StandardErrorContent}"
 
       - name: Release infrastructure lock
         if: ${{ success() && steps.infra_lock.outputs.etag != '' }}

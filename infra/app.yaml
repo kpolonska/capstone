@@ -38,6 +38,10 @@ Resources:
           FromPort: 8080
           ToPort: 8080
           CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 8082
+          ToPort: 8082
+          SourceSecurityGroupId: !ImportValue kv-monitoring-SecurityGroupId
       Tags: [{ Key: Name, Value: kv-coordinator-sg }]
 
   ShardSG:
@@ -100,6 +104,9 @@ Resources:
           WantedBy=multi-user.target
           UNIT
           echo "ROLE=coordinator" > /etc/kv.env
+          echo "REPLICATION_BUCKET=${ReplicationBucket}" >> /etc/kv.env
+          echo "AWS_DEFAULT_REGION=${AWS::Region}" >> /etc/kv.env
+          echo "BUILD_VERSION=${CodeVersion}" >> /etc/kv.env
           systemctl daemon-reload && systemctl enable --now kv
       Tags: [{ Key: Name, Value: kv-coordinator }]
 
@@ -135,6 +142,7 @@ Resources:
           echo "REPLICA_ROLE=leader" >> /etc/kv.env
           echo "REPLICATION_BUCKET=${ReplicationBucket}" >> /etc/kv.env
           echo "AWS_DEFAULT_REGION=${AWS::Region}" >> /etc/kv.env
+          echo "BUILD_VERSION=${CodeVersion}" >> /etc/kv.env
           systemctl daemon-reload && systemctl enable --now kv
       Tags: [{ Key: Name, Value: kv-shard-a }]
 
@@ -170,6 +178,7 @@ Resources:
           echo "REPLICA_ROLE=follower" >> /etc/kv.env
           echo "REPLICATION_BUCKET=${ReplicationBucket}" >> /etc/kv.env
           echo "AWS_DEFAULT_REGION=${AWS::Region}" >> /etc/kv.env
+          echo "BUILD_VERSION=${CodeVersion}" >> /etc/kv.env
           systemctl daemon-reload && systemctl enable --now kv
       Tags: [{ Key: Name, Value: kv-shard-a-follower1 }]
 
@@ -205,6 +214,7 @@ Resources:
           echo "REPLICA_ROLE=follower" >> /etc/kv.env
           echo "REPLICATION_BUCKET=${ReplicationBucket}" >> /etc/kv.env
           echo "AWS_DEFAULT_REGION=${AWS::Region}" >> /etc/kv.env
+          echo "BUILD_VERSION=${CodeVersion}" >> /etc/kv.env
           systemctl daemon-reload && systemctl enable --now kv
       Tags: [{ Key: Name, Value: kv-shard-a-follower2 }]
 
@@ -241,6 +251,7 @@ Resources:
           echo "REPLICA_ROLE=leader" >> /etc/kv.env
           echo "REPLICATION_BUCKET=${ReplicationBucket}" >> /etc/kv.env
           echo "AWS_DEFAULT_REGION=${AWS::Region}" >> /etc/kv.env
+          echo "BUILD_VERSION=${CodeVersion}" >> /etc/kv.env
           systemctl daemon-reload && systemctl enable --now kv
       Tags: [{ Key: Name, Value: kv-shard-b }]
 
@@ -277,6 +288,7 @@ Resources:
           echo "REPLICA_ROLE=follower" >> /etc/kv.env
           echo "REPLICATION_BUCKET=${ReplicationBucket}" >> /etc/kv.env
           echo "AWS_DEFAULT_REGION=${AWS::Region}" >> /etc/kv.env
+          echo "BUILD_VERSION=${CodeVersion}" >> /etc/kv.env
           systemctl daemon-reload && systemctl enable --now kv
       Tags: [{ Key: Name, Value: kv-shard-b-follower1 }]
 
@@ -313,6 +325,7 @@ Resources:
           echo "REPLICA_ROLE=follower" >> /etc/kv.env
           echo "REPLICATION_BUCKET=${ReplicationBucket}" >> /etc/kv.env
           echo "AWS_DEFAULT_REGION=${AWS::Region}" >> /etc/kv.env
+          echo "BUILD_VERSION=${CodeVersion}" >> /etc/kv.env
           systemctl daemon-reload && systemctl enable --now kv
       Tags: [{ Key: Name, Value: kv-shard-b-follower2 }]
 

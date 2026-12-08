@@ -1,6 +1,7 @@
 """Coordinator: public REST API on port 8080 with quorum reads."""
 
 import json
+import os
 import threading
 import urllib.error
 import urllib.request
@@ -12,9 +13,14 @@ from urllib.parse import quote, unquote
 from .common import Base
 from .metrics import Metrics
 from .ring import Ring
+from .migration import MigrationError
+from .migration_controller import MigrationController
 from .write_gate import WriteGate
+from .metadata import MetadataStore
+from .cluster_state import ClusterState
 
 PORT = 8080
+MANAGEMENT_PORT = 8082
 SHARD_TIMEOUT = 3
 
 N = 3
@@ -22,22 +28,64 @@ W = 1
 R = 3
 
 
-def make_handler(ring, shards, tables, lock, write_gate=None):
+def make_handler(
+    ring,
+    shards,
+    tables,
+    lock,
+    write_gate=None,
+    write_epochs=None,
+    cluster_state=None,
+):
     registry = Metrics()
 
     if write_gate is None:
         write_gate = WriteGate()
 
+    if write_epochs is None:
+        write_epochs = {}
+
+    with lock:
+        for shard_id in shards:
+            write_epochs.setdefault(shard_id, 1)
+
+    migration_controller = MigrationController(
+        ring=ring,
+        shards=shards,
+        lock=lock,
+        write_gate=write_gate,
+        write_epochs=write_epochs,
+        cluster_state=cluster_state,
+        tables=tables,
+    )
+
     class CoordinatorHandler(Base):
         metrics = registry
         node_type = "coordinator"
 
-        def _forward(self, shard_url, pkey, method, body=None):
+        def _forward(
+            self,
+            shard_url,
+            pkey,
+            method,
+            body=None,
+            epoch=None,
+        ):
+            headers = {
+                "X-Trace-ID": self.trace_id,
+            }
+
+            if method in ("PUT", "DELETE"):
+                if type(epoch) is not int or epoch < 1:
+                    return 503, b"", None, None
+
+                headers["X-Write-Epoch"] = str(epoch)
+
             req = urllib.request.Request(
                 f"{shard_url}/data/{quote(pkey, safe='')}",
                 data=body,
                 method=method,
-                headers={"X-Trace-ID": self.trace_id},
+                headers=headers,
             )
 
             try:
@@ -77,7 +125,7 @@ def make_handler(ring, shards, tables, lock, write_gate=None):
             except (urllib.error.URLError, OSError, ValueError):
                 return 503, b"", None, None
 
-        def _write(self, replicas, pkey, method, body):
+        def _write(self, replicas, pkey, method, body, epoch):
             leaders = [
                 replica
                 for replica in replicas
@@ -92,6 +140,7 @@ def make_handler(ring, shards, tables, lock, write_gate=None):
                 pkey,
                 method,
                 body,
+                epoch=epoch,
             )
 
         def _quorum_read(self, replicas, pkey, method):
@@ -154,6 +203,21 @@ def make_handler(ring, shards, tables, lock, write_gate=None):
 
             try:
                 with lock:
+                    if cluster_state is not None:
+                        if cluster_state.recovery_required:
+                            return self._write_unavailable(head)
+
+                        if table not in tables:
+                            try:
+                                cluster_state.save(
+                                    ring.shards(),
+                                    tables | {table},
+                                    write_epochs,
+                                    cluster_state.data["migration_pending"],
+                                )
+                            except Exception:
+                                return self._write_unavailable(head)
+
                     tables.add(table)
             finally:
                 write_gate.end_write()
@@ -177,9 +241,18 @@ def make_handler(ring, shards, tables, lock, write_gate=None):
 
             try:
                 pkey = f"{table}/{key}"
+                epoch = None
 
-                # Resolve ownership only after write admission.
+                # Capture ownership, replica addresses and
+                # write epoch under the same coordinator lock.
+                #
+                # A forwarded request must retain this epoch
+                # even if migration changes the ring later.
                 with lock:
+                    if is_write and cluster_state is not None:
+                        if cluster_state.recovery_required:
+                            return self._write_unavailable(head)
+
                     exists = table in tables
 
                     if exists:
@@ -188,8 +261,11 @@ def make_handler(ring, shards, tables, lock, write_gate=None):
 
                             replicas = [
                                 dict(replica)
-                                for replica in shards[shard_id].values()
+                                for replica in shards.get(shard_id, {}).values()
                             ]
+
+                            if is_write:
+                                epoch = write_epochs.get(shard_id)
 
                         except LookupError:
                             shard_id = None
@@ -208,11 +284,24 @@ def make_handler(ring, shards, tables, lock, write_gate=None):
                     )
 
                 if is_write:
+                    if type(epoch) is not int or epoch < 1:
+                        return self.reply_json(
+                            503,
+                            {
+                                "error": (
+                                    f"Shard {shard_id}: "
+                                    "write epoch unavailable"
+                                )
+                            },
+                            head,
+                        )
+
                     status, data, version, timestamp = self._write(
                         replicas,
                         pkey,
                         method,
                         body,
+                        epoch,
                     )
 
                 else:
@@ -225,6 +314,20 @@ def make_handler(ring, shards, tables, lock, write_gate=None):
             finally:
                 if is_write:
                     write_gate.end_write()
+
+            if is_write and status == 409:
+                return self.reply_json(
+                    503,
+                    {
+                        "error": (
+                            f"Shard {shard_id}: "
+                            "write rejected by fencing"
+                        ),
+                        "code": "WRITE_FENCED",
+                    },
+                    head,
+                    headers={"Retry-After": "1"},
+                )
 
             if status == 503:
                 return self.reply_json(
@@ -288,9 +391,20 @@ def make_handler(ring, shards, tables, lock, write_gate=None):
                             "W": W,
                             "R": R,
                         },
+                        "write_epochs": dict(write_epochs),
                     }
 
+                health["metadata_recovery_required"] = (
+                    cluster_state.recovery_required
+                    if cluster_state is not None
+                    else False
+                )
+
                 health["write_gate"] = write_gate.status()
+                health["migration"] = migration_controller.status()
+                health["build_version"] = os.environ.get(
+                    "BUILD_VERSION", "development"
+                )
 
                 return self.reply_json(
                     200, health, head
@@ -345,7 +459,51 @@ def make_handler(ring, shards, tables, lock, write_gate=None):
         def do_DELETE(self):
             self._route()
 
+        def _migration_request(self):
+            try:
+                payload = json.loads(self.read_body())
+                target = payload["shards"]
+
+                if target not in (["a"], ["a", "b"]):
+                    raise ValueError("Unsupported target topology")
+
+                with lock:
+                    candidate = ring.copy()
+
+                    for shard_id in target:
+                        if len(shards.get(shard_id, {})) != N:
+                            raise ValueError(
+                                f"Shard {shard_id} is not fully registered"
+                            )
+
+                    for shard_id in candidate.shards():
+                        if shard_id not in target:
+                            candidate.remove(shard_id)
+
+                    for shard_id in target:
+                        candidate.add(shard_id)
+
+                result = migration_controller.run(candidate)
+
+                return self.reply_json(
+                    200 if result["state"] == "completed" else 503,
+                    result,
+                )
+
+            except MigrationError as exc:
+                return self.reply_json(
+                    409, {"error": str(exc)}
+                )
+
+            except (ValueError, KeyError, TypeError) as exc:
+                return self.reply_json(
+                    400, {"error": str(exc)}
+                )
+
         def do_POST(self):
+            if self.path == "/migration":
+                return self._migration_request()
+
             if self.path != "/shards":
                 return self.reply_json(
                     404, {"error": "not found"}
@@ -380,7 +538,54 @@ def make_handler(ring, shards, tables, lock, write_gate=None):
                     },
                 )
 
+            leader_fence = None
+
+            if cluster_state is not None and role == "leader":
+                try:
+                    with urllib.request.urlopen(
+                        f"{url}/migration/fence",
+                        timeout=SHARD_TIMEOUT,
+                    ) as response:
+                        leader_fence = json.load(response)
+
+                    if (
+                        type(leader_fence["epoch"]) is not int
+                        or leader_fence["epoch"] < 1
+                        or leader_fence["fenced"]
+                    ):
+                        raise ValueError("Leader fence unavailable")
+
+                except Exception:
+                    return self.reply_json(
+                        503,
+                        {"error": "Leader fence verification failed"},
+                    )
+
             with lock:
+                if cluster_state is not None:
+                    if shard_id not in ("a", "b"):
+                        return self.reply_json(
+                            400, {"error": "Unknown shard"}
+                        )
+
+                    if migration_controller.operation_lock.locked():
+                        return self.reply_json(
+                            409, {"error": "Migration in progress"}
+                        )
+
+                if leader_fence is not None:
+                    expected_epoch = write_epochs.get(shard_id, 1)
+
+                    if leader_fence["epoch"] != expected_epoch:
+                        return self.reply_json(
+                            409,
+                            {
+                                "error": "Leader epoch mismatch",
+                                "expected": expected_epoch,
+                                "actual": leader_fence["epoch"],
+                            },
+                        )
+
                 replicas = shards.setdefault(shard_id, {})
 
                 if replica_id not in replicas and len(replicas) >= N:
@@ -410,7 +615,11 @@ def make_handler(ring, shards, tables, lock, write_gate=None):
                     "role": role,
                 }
 
-                if activate:
+                # Re-registration must not reset an
+                # existing shard's write epoch.
+                write_epochs.setdefault(shard_id, 1)
+
+                if activate and cluster_state is None:
                     ring.add(shard_id)
 
             return self.reply_json(
@@ -423,17 +632,95 @@ def make_handler(ring, shards, tables, lock, write_gate=None):
                 },
             )
 
+    CoordinatorHandler.migration_controller = migration_controller
     CoordinatorHandler.write_gate = write_gate
+    CoordinatorHandler.write_epochs = write_epochs
 
     return CoordinatorHandler
 
 
-def serve(port=PORT):
+def separate_handlers(handler):
+    class PublicHandler(handler):
+        def do_GET(self):
+            self._route()
+
+        def do_POST(self):
+            self.close_connection = True
+            return self.reply_json(
+                404, {"error": "not found"}
+            )
+
+    class ManagementHandler(handler):
+        def do_GET(self):
+            if self.path in ("/health", "/shards"):
+                return super().do_GET()
+
+            return self.reply_json(
+                404, {"error": "not found"}
+            )
+
+        def do_POST(self):
+            if self.path in ("/shards", "/migration"):
+                return super().do_POST()
+
+            self.close_connection = True
+            return self.reply_json(
+                404, {"error": "not found"}
+            )
+
+        def do_HEAD(self):
+            return self.reply_json(
+                405, {"error": "method not allowed"},
+                True,
+            )
+
+        def do_PUT(self):
+            self.close_connection = True
+            return self.reply_json(
+                405, {"error": "method not allowed"}
+            )
+
+        def do_DELETE(self):
+            self.close_connection = True
+            return self.reply_json(
+                405, {"error": "method not allowed"}
+            )
+
+    return PublicHandler, ManagementHandler
+
+
+def serve(port=PORT, management_port=MANAGEMENT_PORT):
     ring = Ring()
     shards = {}
     tables = set()
     lock = threading.Lock()
     write_gate = WriteGate()
+    write_epochs = {}
+
+    import boto3
+
+    bucket = os.environ["REPLICATION_BUCKET"]
+
+    initial_shards = (
+        ["a", "b"]
+        if os.environ.get("ENABLE_SHARD_B", "true") == "true"
+        else ["a"]
+    )
+
+    cluster_state = ClusterState(
+        MetadataStore(
+            boto3.client("s3"),
+            bucket,
+            "coordinator",
+        ),
+        initial_shards,
+    )
+
+    for shard_id in cluster_state.data["active_shards"]:
+        ring.add(shard_id)
+
+    tables.update(cluster_state.data["tables"])
+    write_epochs.update(cluster_state.data["write_epochs"])
 
     handler = make_handler(
         ring,
@@ -441,13 +728,36 @@ def serve(port=PORT):
         tables,
         lock,
         write_gate=write_gate,
+        write_epochs=write_epochs,
+        cluster_state=cluster_state,
     )
 
-    server = ThreadingHTTPServer(
+    public_handler, management_handler = separate_handlers(
+        handler
+    )
+
+    public_server = ThreadingHTTPServer(
         ("0.0.0.0", port),
-        handler,
+        public_handler,
+    )
+
+    management_server = ThreadingHTTPServer(
+        ("0.0.0.0", management_port),
+        management_handler,
     )
 
     handler.metrics.start_server()
 
-    server.serve_forever()
+    management_thread = threading.Thread(
+        target=management_server.serve_forever,
+        daemon=True,
+    )
+
+    management_thread.start()
+
+    try:
+        public_server.serve_forever()
+    finally:
+        management_server.shutdown()
+        management_server.server_close()
+        public_server.server_close()
