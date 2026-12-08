@@ -14,8 +14,8 @@ Preserve three replicas per shard (N=3, W=1, R=3).
 | Scale-up duration | 30 seconds | Six evaluation intervals without unnecessarily delaying provisioning. |
 | Scale-down READ p99 | < 500 ms | 50% of the scale-up threshold to provide a safety margin. |
 | Scale-down WRITE p99 | < 250 ms | 50% of the scale-up threshold to provide a safety margin. |
-| Scale-down duration | 5 minutes | Avoid migration during temporary decreases in demand. |
-| Cooldown after migration | 5 minutes | Allow replication and performance to stabilize. |
+| Scale-down duration | 2 minutes | Four times the scale-up duration to avoid premature removal. |
+| Cooldown after migration | 1 minute | Collect a complete latency measurement window under the new configuration. |
 | Evaluation interval | 5 seconds | Matches the existing Prometheus collection interval. |
 | Latency calculation window | 60 seconds | Balance responsiveness and statistical stability. |
 
@@ -45,3 +45,4 @@ Prevent overlapping scaling operations.
 
 Use YCSB to verify scaling under gradual load increases,
 sudden spikes and sustained high load.
+
