@@ -16,10 +16,12 @@ class ClusterState:
                     shard: 1 for shard in initial_shards
                 },
                 "migration_pending": False,
+                "replicas": {},
             }
 
             store.save(saved)
 
+        saved.setdefault("replicas", {})
         self.data = saved
         self.interrupted = saved["migration_pending"]
 
@@ -42,6 +44,7 @@ class ClusterState:
         tables,
         write_epochs,
         migration_pending,
+        replicas=None,
     ):
         if self.failed:
             raise RuntimeError(
@@ -53,6 +56,17 @@ class ClusterState:
             "tables": sorted(tables),
             "write_epochs": dict(write_epochs),
             "migration_pending": migration_pending,
+            "replicas": {
+                shard_id: {
+                    replica_id: dict(replica)
+                    for replica_id, replica in members.items()
+                }
+                for shard_id, members in (
+                    replicas
+                    if replicas is not None
+                    else self.data.get("replicas", {})
+                ).items()
+            },
         }
 
         try:

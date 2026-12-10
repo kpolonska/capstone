@@ -228,6 +228,10 @@ class MigrationController:
                     self.tables,
                     self.write_epochs,
                     False,
+                    replicas={
+                        shard_id: self.shards[shard_id]
+                        for shard_id in candidate
+                    },
                 )
 
             for shard_id in sorted(candidate - current):

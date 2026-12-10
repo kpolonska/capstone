@@ -586,7 +586,7 @@ def make_handler(
                             },
                         )
 
-                replicas = shards.setdefault(shard_id, {})
+                replicas = dict(shards.get(shard_id, {}))
 
                 if replica_id not in replicas and len(replicas) >= N:
                     return self.reply_json(
@@ -615,9 +615,35 @@ def make_handler(
                     "role": role,
                 }
 
-                # Re-registration must not reset an
-                # existing shard's write epoch.
-                write_epochs.setdefault(shard_id, 1)
+                updated_epochs = dict(write_epochs)
+                updated_epochs.setdefault(shard_id, 1)
+
+                if cluster_state is not None:
+                    if cluster_state.recovery_required:
+                        return self.reply_json(
+                            503,
+                            {"error": "Cluster metadata requires recovery"},
+                        )
+
+                    updated_shards = dict(shards)
+                    updated_shards[shard_id] = replicas
+
+                    try:
+                        cluster_state.save(
+                            ring.shards(),
+                            tables,
+                            updated_epochs,
+                            cluster_state.data["migration_pending"],
+                            replicas=updated_shards,
+                        )
+                    except Exception:
+                        return self.reply_json(
+                            503,
+                            {"error": "Replica persistence failed"},
+                        )
+
+                shards[shard_id] = replicas
+                write_epochs.update(updated_epochs)
 
                 if activate and cluster_state is None:
                     ring.add(shard_id)
@@ -721,6 +747,15 @@ def serve(port=PORT, management_port=MANAGEMENT_PORT):
 
     tables.update(cluster_state.data["tables"])
     write_epochs.update(cluster_state.data["write_epochs"])
+
+    shards.update({
+        shard_id: {
+            replica_id: dict(replica)
+            for replica_id, replica in replicas.items()
+        }
+        for shard_id, replicas in
+        cluster_state.data["replicas"].items()
+    })
 
     handler = make_handler(
         ring,
