@@ -15,7 +15,8 @@ ALLOW_DELETE = os.environ.get("KV_MCP_ALLOW_DELETE", "false").lower() == "true"
 if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", TABLE):
     raise ValueError("Invalid configured table name")
 
-TIMEOUT = 10
+READ_TIMEOUT = 10
+WRITE_TIMEOUT = 75
 MAX_VALUE_BYTES = 65536
 
 
@@ -45,7 +46,7 @@ def request(method, key=None, value=None):
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
+        with urllib.request.urlopen(req, timeout=WRITE_TIMEOUT if method in ("PUT", "DELETE") else READ_TIMEOUT) as response:
             return response.status, response.read()
 
     except urllib.error.HTTPError as error:

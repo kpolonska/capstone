@@ -5,6 +5,7 @@ import time
 
 
 MAX_FREEZE_SECONDS = 60.0
+WRITE_WAIT_TIMEOUT = 65.0
 MAX_WAITING_WRITES = 100
 
 
@@ -21,7 +22,7 @@ class WriteGate:
         self.waiting_writes = 0
         self.freeze_started = None
 
-    def begin_write(self, timeout=2.0):
+    def begin_write(self, timeout=WRITE_WAIT_TIMEOUT):
         """Wait for permission to start a write."""
         deadline = time.monotonic() + timeout
 

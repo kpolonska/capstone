@@ -67,7 +67,7 @@ Terminate the removed shard only after successful migration.
 |---|---|---|
 
 | Maximum write freeze | 60 seconds | Allow final synchronization and verification under real AWS network and storage latency. |
-| Client write waiting timeout | 2 seconds | Bound individual client waiting time during migration. |
+| Client write waiting timeout | 65 seconds | Bound individual client waiting time during migration. |
 
 | Read availability | Continuous | Keep the original ring active until cutover. |
 
