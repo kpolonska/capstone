@@ -7,7 +7,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 
-MIGRATION_TIMEOUT = 60
+MIGRATION_TIMEOUT = 10
 REPLICA_COUNT = 3
 
 

@@ -1,20 +1,61 @@
 ﻿import asyncio
 import os
 import sys
+import subprocess
 
 from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 
+def aws_query(*args):
+    return subprocess.check_output(
+        ["aws", *args, "--region", "us-east-1", "--output", "text"],
+        text=True,
+    ).strip()
+
+
+def resolve_coordinator_url():
+    configured_url = os.environ.get("KV_COORDINATOR_URL")
+
+    if configured_url:
+        return configured_url.rstrip("/")
+
+    instance_id = aws_query(
+        "cloudformation",
+        "describe-stack-resource",
+        "--stack-name", "kv-app",
+        "--logical-resource-id", "Coordinator",
+        "--query", "StackResourceDetail.PhysicalResourceId",
+    )
+
+    public_ip = aws_query(
+        "ec2",
+        "describe-instances",
+        "--instance-ids", instance_id,
+        "--query", "Reservations[0].Instances[0].PublicIpAddress",
+    )
+
+    if public_ip in ("", "None", "null"):
+        raise RuntimeError("Coordinator has no public IP address")
+
+    return f"http://{public_ip}:8080"
+
+
 async def main():
+    coordinator_url = resolve_coordinator_url()
+
+    print(f"Coordinator: {coordinator_url}")
+
     params = StdioServerParameters(
         command=sys.executable,
-        args=[str(Path("mcp/server.py").resolve())],
+        args=[str(Path(__file__).resolve().with_name("server.py"))],
         env={
-            **os.environ,
+            "KV_COORDINATOR_URL": coordinator_url,
             "KV_MCP_TABLE": "mcp-agent",
-            "KV_MCP_ALLOW_DELETE": os.environ.get("KV_MCP_ALLOW_DELETE", "false"),
+            "KV_MCP_ALLOW_DELETE": os.environ.get(
+                "KV_MCP_ALLOW_DELETE", "false"
+            ),
         },
     )
 
@@ -45,4 +86,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-

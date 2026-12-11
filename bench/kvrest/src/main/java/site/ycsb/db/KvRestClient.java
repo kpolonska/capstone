@@ -53,8 +53,7 @@ public class KvRestClient extends DB {
         ? HttpRequest.BodyPublishers.noBody()
         : HttpRequest.BodyPublishers.ofByteArray(body);
     HttpRequest req = HttpRequest.newBuilder(URI.create(base + path))
-        .timeout(Duration.ofSeconds(
-            method.equals("PUT") || method.equals("DELETE") ? 75 : 10))
+        .timeout(Duration.ofSeconds(10))
         .method(method, pub)
         .build();
     return http.send(req, HttpResponse.BodyHandlers.ofByteArray());
